@@ -1,0 +1,935 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { RefreshCw, RotateCcw, Save } from 'lucide-react';
+import {
+  DEFAULT_PLAYGROUND_SESSION_ID,
+  type PlaygroundDepthDebugSummary,
+  type PlaygroundEventKind,
+  type PlaygroundSessionRecord,
+  evaluateCharacterFootprint,
+  inspectCharacterCapabilities,
+  resolvePlaygroundCharacterFrame,
+  stepCharacterMovement,
+} from '../../character-playground/index.ts';
+import type {
+  PlaygroundCatalogCharacterEntry,
+  PlaygroundCatalogMapOption,
+  PlaygroundDependencyCheckReport,
+} from '../../character-playground/serverPlayground.ts';
+import {
+  type MapDefinitionsLookup,
+  type MapRevision,
+  buildSmallRiversideHomesteadBlueprint,
+} from '../../environment-studio/index.ts';
+import { type PixelBuffer, decodePngBlobToPixelBuffer } from '../../pixel-editor/index.ts';
+import { CapabilityInspectorCard } from './CapabilityInspectorCard.tsx';
+import { CharacterSelectorPanel } from './CharacterSelectorPanel.tsx';
+import { PlaygroundCanvas } from './PlaygroundCanvas.tsx';
+import { PlaygroundControlsPanels } from './PlaygroundControlsPanels.tsx';
+
+export interface CharacterPlaygroundProps {
+  libraryRefreshSignal?: number;
+}
+
+function makeClientEvent(kind: PlaygroundEventKind, message: string) {
+  return {
+    eventId: `pevt-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+    timestamp: new Date().toISOString(),
+    kind,
+    message: message.slice(0, 500),
+  };
+}
+
+export function CharacterPlayground({ libraryRefreshSignal = 0 }: CharacterPlaygroundProps) {
+  const [characters, setCharacters] = useState<PlaygroundCatalogCharacterEntry[]>([]);
+  const [maps, setMaps] = useState<PlaygroundCatalogMapOption[]>([]);
+  const [definitionsLookup, setDefinitionsLookup] = useState<MapDefinitionsLookup>({
+    terrainSetsByRevisionId: {},
+    objectsByRevisionId: {},
+    structuresByRevisionId: {},
+  });
+  const [session, setSession] = useState<PlaygroundSessionRecord | null>(null);
+  const [dependencyReport, setDependencyReport] =
+    useState<PlaygroundDependencyCheckReport | null>(null);
+  const [buffersBySha, setBuffersBySha] = useState<Record<string, PixelBuffer | undefined>>({});
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [depthDebug, setDepthDebug] = useState<PlaygroundDepthDebugSummary | null>(null);
+  const [animElapsedMs, setAnimElapsedMs] = useState(0);
+
+  const inputVectorRef = useRef<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
+  const lastBlockedKeyRef = useRef<string | null>(null);
+  const requestedBlobsRef = useRef<Set<string>>(new Set());
+
+  const fallbackBaseline = useMemo(
+    () => buildSmallRiversideHomesteadBlueprint(),
+    [],
+  );
+
+  const ensureBlobsLoaded = useCallback(async (shas: string[]) => {
+    const missing = Array.from(new Set(shas)).filter(
+      (sha) => sha && !requestedBlobsRef.current.has(sha),
+    );
+    if (missing.length === 0) return;
+
+    for (const sha of missing) {
+      requestedBlobsRef.current.add(sha);
+    }
+
+    const next: Record<string, PixelBuffer> = {};
+    for (const sha of missing) {
+      try {
+        const res = await fetch(`/api/library/blobs/${encodeURIComponent(sha)}`);
+        if (!res.ok) continue;
+        const blob = await res.blob();
+        next[sha] = await decodePngBlobToPixelBuffer(blob);
+      } catch {
+        // Validation surfaces broken blobs cleanly
+      }
+    }
+    if (Object.keys(next).length > 0) {
+      setBuffersBySha((prev) => ({ ...prev, ...next }));
+    }
+  }, []);
+
+  const loadWorkspace = useCallback(async () => {
+    setLoading(true);
+    setErrorMessage(null);
+    try {
+      const [catRes, sessRes] = await Promise.all([
+        fetch('/api/playground/catalog'),
+        fetch(
+          `/api/playground/sessions?sessionId=${encodeURIComponent(DEFAULT_PLAYGROUND_SESSION_ID)}`,
+        ),
+      ]);
+      const [catJson, sessJson] = await Promise.all([catRes.json(), sessRes.json()]);
+
+      if (!catRes.ok || !catJson.ok) {
+        setErrorMessage(
+          catJson?.error?.message ?? 'Unable to load Character Playground catalog.',
+        );
+      } else {
+        setCharacters(catJson.characters ?? []);
+        setMaps(catJson.maps ?? []);
+        setDefinitionsLookup(
+          catJson.definitionsLookup ?? {
+            terrainSetsByRevisionId: {},
+            objectsByRevisionId: {},
+            structuresByRevisionId: {},
+          },
+        );
+      }
+
+      if (!sessRes.ok || !sessJson.ok) {
+        setErrorMessage(
+          sessJson?.error?.message ?? 'Unable to load Character Playground session.',
+        );
+      } else {
+        setSession(sessJson.session);
+        setDependencyReport(sessJson.dependencyReport ?? null);
+      }
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Network error loading Character Playground.',
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadWorkspace();
+  }, [loadWorkspace, libraryRefreshSignal]);
+
+  // Resolve pinned map revision (read-only consumer)
+  const activeMapRevision: MapRevision = useMemo(() => {
+    if (!session) return fallbackBaseline;
+    const matchedMap = maps.find(
+      (m) => m.mapId === session.mapPin.mapId && m.source === session.mapPin.source,
+    );
+    const matchedRev = matchedMap?.revisions.find(
+      (r) => r.revisionId === session.mapPin.revisionId,
+    );
+    return matchedRev ?? fallbackBaseline;
+  }, [session, maps, fallbackBaseline]);
+
+  // Resolve selected character entry, exact version, directional set, and animations
+  const selectedCharacterEntry = useMemo(() => {
+    if (!session?.characterPin) return null;
+    return (
+      characters.find((c) => c.asset.assetId === session.characterPin?.assetId) ?? null
+    );
+  }, [session?.characterPin, characters]);
+
+  const selectedCharacterVersion = useMemo(() => {
+    if (!session?.characterPin || !selectedCharacterEntry) return null;
+    return (
+      selectedCharacterEntry.versions.find(
+        (v) => v.versionId === session.characterPin?.versionId,
+      ) ?? null
+    );
+  }, [session?.characterPin, selectedCharacterEntry]);
+
+  const activeCapabilityReport = useMemo(() => {
+    if (!selectedCharacterEntry || !selectedCharacterVersion || !session?.characterPin) {
+      return null;
+    }
+    return inspectCharacterCapabilities({
+      asset: selectedCharacterEntry.asset,
+      version: selectedCharacterVersion,
+      directionalSpriteSets: selectedCharacterEntry.linkedSpriteSets,
+      animations: selectedCharacterEntry.linkedAnimations,
+      selectedDirectionalSpriteSetId:
+        session.characterPin.selectedDirectionalSpriteSetId,
+    });
+  }, [selectedCharacterEntry, selectedCharacterVersion, session?.characterPin]);
+
+  const activeDirectionalSpriteSet = useMemo(() => {
+    if (!selectedCharacterEntry || !session?.characterPin?.selectedDirectionalSpriteSetId) {
+      return null;
+    }
+    return (
+      selectedCharacterEntry.linkedSpriteSets.find(
+        (s) => s.spriteSetId === session.characterPin?.selectedDirectionalSpriteSetId,
+      ) ?? null
+    );
+  }, [selectedCharacterEntry, session?.characterPin?.selectedDirectionalSpriteSetId]);
+
+  const visualFrame = useMemo(() => {
+    if (!session?.characterPin) return null;
+    return resolvePlaygroundCharacterFrame({
+      staticSource: {
+        sourceBlobSha256: session.characterPin.sourceBlobSha256,
+        naturalDimensions: session.characterPin.naturalDimensions,
+      },
+      directionalSpriteSet: activeDirectionalSpriteSet,
+      animations: selectedCharacterEntry?.linkedAnimations ?? [],
+      selectedAnimationId: session.characterPin.selectedAnimationId,
+      selectedAnimationRevisionId: session.characterPin.selectedAnimationRevisionId,
+      selectedCategory: session.animationState.selectedCategory,
+      facingDirectionId: session.movement.facingDirectionId,
+      isMoving: session.movement.isMoving,
+      isPlaying: session.animationState.isPlaying,
+      elapsedMs: animElapsedMs,
+      manualFrameIndex: session.animationState.manualFrameIndex,
+      speedScale: session.animationState.speedScale,
+    });
+  }, [
+    session?.characterPin,
+    session?.animationState,
+    session?.movement.facingDirectionId,
+    session?.movement.isMoving,
+    activeDirectionalSpriteSet,
+    selectedCharacterEntry,
+    animElapsedMs,
+  ]);
+
+  // Preload PNG blobs needed by character, animations, directional sets, and map Stage A bindings
+  useEffect(() => {
+    const shas: string[] = [];
+    if (session?.characterPin?.sourceBlobSha256) {
+      shas.push(session.characterPin.sourceBlobSha256);
+    }
+    if (visualFrame?.sourceBlobSha256) {
+      shas.push(visualFrame.sourceBlobSha256);
+    }
+    for (const pin of activeMapRevision.dependencyPins) {
+      for (const ref of pin.referencedAssets) {
+        if (ref.sourceBlobSha256) shas.push(ref.sourceBlobSha256);
+      }
+    }
+    if (shas.length > 0) {
+      void ensureBlobsLoaded(shas);
+    }
+  }, [session?.characterPin, visualFrame?.sourceBlobSha256, activeMapRevision, ensureBlobsLoaded]);
+
+  // Real-time deterministic movement & M4 animation loop
+  useEffect(() => {
+    if (!session) return;
+    let rafId = 0;
+    let lastTime = performance.now();
+
+    const tick = (now: number) => {
+      const dtMs = Math.min(80, Math.max(0, now - lastTime));
+      lastTime = now;
+      const vec = inputVectorRef.current;
+      const isKeyHeld = vec.dx !== 0 || vec.dy !== 0;
+
+      if (
+        (session.animationState.isPlaying || (isKeyHeld && session.movement.testingEnabled && !session.movement.paused)) &&
+        activeCapabilityReport?.supportsAnimationPlayback
+      ) {
+        setAnimElapsedMs((prev) => prev + dtMs);
+      }
+
+      if (isKeyHeld && session.movement.testingEnabled && !session.movement.paused) {
+        setSession((prev) => {
+          if (!prev) return prev;
+          const stepRes = stepCharacterMovement({
+            revision: activeMapRevision,
+            lookup: definitionsLookup,
+            movement: prev.movement,
+            collision: prev.collision,
+            inputVector: vec,
+            deltaSeconds: dtMs / 1000,
+            availableDirections: activeCapabilityReport?.availableDirections ?? [],
+          });
+
+          let nextLog = prev.eventLog;
+          if (stepRes.blocked && stepRes.blockedReason) {
+            if (lastBlockedKeyRef.current !== stepRes.blockedReason) {
+              lastBlockedKeyRef.current = stepRes.blockedReason;
+              nextLog = [
+                makeClientEvent(
+                  'movement_blocked',
+                  `Movement blocked by ${stepRes.blockedReason}`,
+                ),
+                ...nextLog,
+              ].slice(0, 200);
+            }
+          } else {
+            lastBlockedKeyRef.current = null;
+          }
+
+          if (stepRes.elevationChanged) {
+            nextLog = [
+              makeClientEvent(
+                'elevation_changed',
+                `Elevation tier changed to Tier ${stepRes.movement.elevationTier} (${stepRes.evaluation.primaryEval.source}).`,
+              ),
+              ...nextLog,
+            ].slice(0, 200);
+          }
+
+          if (stepRes.directionChanged) {
+            nextLog = [
+              makeClientEvent(
+                'direction_changed',
+                `Facing direction switched to ${stepRes.movement.facingDirectionId}.`,
+              ),
+              ...nextLog,
+            ].slice(0, 200);
+          }
+
+          return {
+            ...prev,
+            movement: stepRes.movement,
+            eventLog: nextLog,
+          };
+        });
+      }
+
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [
+    Boolean(session),
+    session?.animationState.isPlaying,
+    session?.movement.testingEnabled,
+    session?.movement.paused,
+    activeMapRevision,
+    definitionsLookup,
+    activeCapabilityReport,
+  ]);
+
+  const pointEval = useMemo(() => {
+    if (!session) {
+      return {
+        walkable: true,
+        mode: 'walkable',
+        source: 'default_ground',
+        onRampId: null,
+        activeElevationRegionId: null,
+      };
+    }
+    const res = evaluateCharacterFootprint({
+      revision: activeMapRevision,
+      lookup: definitionsLookup,
+      worldX: session.movement.worldX,
+      worldY: session.movement.worldY,
+      collision: session.collision,
+    });
+    return {
+      walkable: res.walkable,
+      mode: res.blockedMode ?? res.primaryEval.mode,
+      source: res.blockedBySource ?? res.primaryEval.source,
+      onRampId: res.onRampId,
+      activeElevationRegionId: res.activeElevationRegionId,
+    };
+  }, [session, activeMapRevision, definitionsLookup]);
+
+  const persistSession = async (candidate: PlaygroundSessionRecord) => {
+    setSaving(true);
+    setErrorMessage(null);
+    setStatusMessage(null);
+    try {
+      const res = await fetch(
+        `/api/playground/sessions/${encodeURIComponent(candidate.sessionId)}`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(candidate),
+        },
+      );
+      const json = await res.json();
+      if (!res.ok || !json.ok) {
+        setErrorMessage(
+          json?.error?.message ?? 'Failed to save Playground session.',
+        );
+        return;
+      }
+      setSession(json.session);
+      setDependencyReport(json.dependencyReport ?? null);
+      setStatusMessage('Playground session persisted independently.');
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Network error saving session.',
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleResetSession = async () => {
+    setSaving(true);
+    setErrorMessage(null);
+    setStatusMessage(null);
+    try {
+      const res = await fetch(
+        `/api/playground/sessions/${encodeURIComponent(
+          session?.sessionId ?? DEFAULT_PLAYGROUND_SESSION_ID,
+        )}/reset`,
+        { method: 'POST' },
+      );
+      const json = await res.json();
+      if (!res.ok || !json.ok) {
+        setErrorMessage(json?.error?.message ?? 'Unable to reset session.');
+        return;
+      }
+      setSession(json.session);
+      setDependencyReport(json.dependencyReport ?? null);
+      setAnimElapsedMs(0);
+      setStatusMessage('Playground session reset to defaults.');
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Network error resetting session.',
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (loading && !session) {
+    return (
+      <div className="rounded-xl border border-slate-800 bg-[#0d121c] p-8 text-sm text-slate-300">
+        Loading Character Playground...
+      </div>
+    );
+  }
+
+  if (!session) {
+    return (
+      <div className="rounded-xl border border-rose-500/40 bg-rose-950/20 p-6 text-sm text-rose-200">
+        {errorMessage ?? 'Unable to initialize Character Playground session.'}
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      {/* Dedicated Top Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3.5">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+            <span>Dedicated Test Bench</span>
+            <span>·</span>
+            <span className="font-mono text-slate-300">
+              Map: {session.mapPin.title} (rev {session.mapPin.revisionNumber})
+            </span>
+          </div>
+          <h1 className="text-2xl font-semibold tracking-tight text-white">
+            Character Playground
+          </h1>
+          <p className="text-xs text-slate-300">
+            Test Library characters in an interactive 2.5D environment using exact immutable
+            versions, real M4 animations, and honest capability inspection.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void loadWorkspace()}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <span>Reload Catalog</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleResetSession()}
+            disabled={saving}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            <span>Reset Defaults</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void persistSession(session)}
+            disabled={saving}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50 whitespace-nowrap"
+          >
+            <Save className="h-3.5 w-3.5" />
+            <span>{saving ? 'Saving...' : 'Save Session'}</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Banners */}
+      {errorMessage && (
+        <div
+          role="alert"
+          className="rounded-lg border border-rose-500/40 bg-rose-950/30 px-4 py-2 text-xs text-rose-200"
+        >
+          {errorMessage}
+        </div>
+      )}
+
+      {dependencyReport && !dependencyReport.valid && (
+        <div
+          role="alert"
+          className="rounded-lg border border-amber-500/40 bg-amber-950/30 px-4 py-2 text-xs text-amber-200"
+        >
+          Missing dependency detected: {dependencyReport.missingDependencies.join(' · ')}
+        </div>
+      )}
+
+      {statusMessage && (
+        <div className="rounded-lg border border-emerald-500/30 bg-emerald-950/20 px-4 py-2 text-xs text-emerald-200">
+          {statusMessage}
+        </div>
+      )}
+
+      {/* Independent 3-Column Test-Bench Layout */}
+      <div className="grid grid-cols-1 xl:grid-cols-[310px_minmax(0,1fr)_330px] gap-4 items-start">
+        {/* Left Column: Library Character Selector + Capability Inspector */}
+        <div className="space-y-4">
+          <CharacterSelectorPanel
+            characters={characters}
+            selectedPin={session.characterPin}
+            onSelectCharacterVersion={({
+              entry,
+              versionId,
+              directionalSpriteSetId,
+              animationId,
+            }) => {
+              const targetVer = entry.versions.find((v) => v.versionId === versionId);
+              if (!targetVer) return;
+              const cap = inspectCharacterCapabilities({
+                asset: entry.asset,
+                version: targetVer,
+                directionalSpriteSets: entry.linkedSpriteSets,
+                animations: entry.linkedAnimations,
+                selectedDirectionalSpriteSetId: directionalSpriteSetId,
+              });
+              const defaultDir = cap.availableDirections[0] ?? 'S';
+              const defaultCat = cap.availableAnimations[0]?.category ?? 'idle';
+              const nextPin = {
+                assetId: entry.asset.assetId,
+                versionId: targetVer.versionId,
+                semver: targetVer.semver,
+                assetKind: entry.asset.assetKind,
+                slug: entry.asset.slug,
+                displayName: entry.displayName,
+                sourceBlobSha256: targetVer.versionRelationships.sourceBlobSha256,
+                naturalDimensions: targetVer.metrics.originalSourceDimensions,
+                selectedDirectionalSpriteSetId: directionalSpriteSetId,
+                selectedDirectionalSpriteRevision:
+                  entry.linkedSpriteSets.find(
+                    (s) => s.spriteSetId === directionalSpriteSetId,
+                  )?.currentRevision ?? null,
+                selectedAnimationId: animationId,
+                selectedAnimationRevisionId:
+                  entry.linkedAnimations.find((a) => a.animationId === animationId)
+                    ?.currentRevisionId ?? null,
+              };
+
+              setAnimElapsedMs(0);
+              setSession((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      characterPin: nextPin,
+                      movement: {
+                        ...prev.movement,
+                        facingDirectionId: defaultDir,
+                      },
+                      collision: {
+                        ...prev.collision,
+                        groundAnchorX: Math.round(
+                          targetVer.metrics.originalSourceDimensions.width / 2,
+                        ),
+                        groundAnchorY: Math.max(
+                          4,
+                          targetVer.metrics.originalSourceDimensions.height - 2,
+                        ),
+                      },
+                      animationState: {
+                        ...prev.animationState,
+                        selectedCategory: defaultCat,
+                        isPlaying: false,
+                        manualFrameIndex: 0,
+                      },
+                      eventLog: [
+                        makeClientEvent(
+                          'character_selected',
+                          `Pinned "${entry.displayName}" v${targetVer.semver} (${cap.capabilityLabel}).`,
+                        ),
+                        ...prev.eventLog,
+                      ].slice(0, 200),
+                    }
+                  : prev,
+              );
+            }}
+          />
+
+          <CapabilityInspectorCard report={activeCapabilityReport} />
+        </div>
+
+        {/* Center Stage: Live Interactive 2.5D Playground Viewport */}
+        <PlaygroundCanvas
+          mapRevision={activeMapRevision}
+          definitionsLookup={definitionsLookup}
+          buffersBySha={buffersBySha}
+          characterLabel={session.characterPin?.displayName ?? null}
+          visualFrame={visualFrame}
+          movement={session.movement}
+          collision={session.collision}
+          camera={session.camera}
+          debug={session.debug}
+          onFreePanCamera={(cx, cy) =>
+            setSession((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    camera: { ...prev.camera, freeCenterX: cx, freeCenterY: cy },
+                  }
+                : prev,
+            )
+          }
+          onZoomChange={(zoom) =>
+            setSession((prev) =>
+              prev ? { ...prev, camera: { ...prev.camera, zoom } } : prev,
+            )
+          }
+          onCameraModeChange={(mode) =>
+            setSession((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    camera: {
+                      ...prev.camera,
+                      mode,
+                      freeCenterX:
+                        mode === 'free'
+                          ? prev.movement.worldX
+                          : prev.camera.freeCenterX,
+                      freeCenterY:
+                        mode === 'free'
+                          ? prev.movement.worldY
+                          : prev.camera.freeCenterY,
+                    },
+                  }
+                : prev,
+            )
+          }
+          onResetCamera={() =>
+            setSession((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    camera: {
+                      ...prev.camera,
+                      mode: 'follow',
+                      zoom: 1.5,
+                      freeCenterX: prev.movement.worldX,
+                      freeCenterY: prev.movement.worldY,
+                    },
+                  }
+                : prev,
+            )
+          }
+          onToggleTesting={() =>
+            setSession((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    movement: {
+                      ...prev.movement,
+                      testingEnabled: !prev.movement.testingEnabled,
+                      isMoving: false,
+                    },
+                  }
+                : prev,
+            )
+          }
+          onTogglePause={() =>
+            setSession((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    movement: {
+                      ...prev.movement,
+                      paused: !prev.movement.paused,
+                      isMoving: false,
+                    },
+                  }
+                : prev,
+            )
+          }
+          onResetToSpawn={() => {
+            const sp = activeMapRevision.spawnPoints[0] ?? {
+              worldX: 304,
+              worldY: 368,
+              elevationTier: 0,
+            };
+            setSession((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    movement: {
+                      ...prev.movement,
+                      worldX: sp.worldX,
+                      worldY: sp.worldY,
+                      elevationTier: sp.elevationTier,
+                      elevationPx: sp.elevationTier * 16,
+                      isMoving: false,
+                    },
+                  }
+                : prev,
+            );
+          }}
+          onKeyVectorChange={(dx, dy) => {
+            inputVectorRef.current = { dx, dy };
+            if (dx === 0 && dy === 0) {
+              setSession((prev) =>
+                prev && prev.movement.isMoving
+                  ? { ...prev, movement: { ...prev.movement, isMoving: false } }
+                  : prev,
+              );
+            }
+          }}
+          onStepNudge={(dx, dy) => {
+            setSession((prev) => {
+              if (!prev) return prev;
+              const stepRes = stepCharacterMovement({
+                revision: activeMapRevision,
+                lookup: definitionsLookup,
+                movement: prev.movement,
+                collision: prev.collision,
+                inputVector: { dx, dy },
+                deltaSeconds: 0.1,
+                availableDirections: activeCapabilityReport?.availableDirections ?? [],
+              });
+              let nextLog = prev.eventLog;
+              if (stepRes.blocked && stepRes.blockedReason) {
+                nextLog = [
+                  makeClientEvent(
+                    'movement_blocked',
+                    `Movement blocked by ${stepRes.blockedReason}`,
+                  ),
+                  ...nextLog,
+                ].slice(0, 200);
+              }
+              return {
+                ...prev,
+                movement: { ...stepRes.movement, isMoving: false },
+                eventLog: nextLog,
+              };
+            });
+          }}
+          onDepthDebugChange={setDepthDebug}
+        />
+
+        {/* Right Column: Inspector Controls, Animation Playback, Camera, Debug & Event Log */}
+        <PlaygroundControlsPanels
+          maps={maps}
+          mapPin={session.mapPin}
+          onSelectMapRevision={(opt, revisionId) => {
+            const targetRev =
+              opt.revisions.find((r) => r.revisionId === revisionId) ??
+              opt.revisions[opt.revisions.length - 1];
+            if (!targetRev) return;
+            const spawn = targetRev.spawnPoints[0] ?? {
+              worldX: 304,
+              worldY: 368,
+              elevationTier: 0,
+            };
+            setSession((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    mapPin: {
+                      source: opt.source,
+                      mapId: opt.mapId,
+                      revisionId: targetRev.revisionId,
+                      revisionNumber: targetRev.revisionNumber,
+                      title: opt.title,
+                    },
+                    movement: {
+                      ...prev.movement,
+                      worldX: spawn.worldX,
+                      worldY: spawn.worldY,
+                      elevationTier: spawn.elevationTier,
+                      elevationPx: spawn.elevationTier * 16,
+                    },
+                    eventLog: [
+                      makeClientEvent(
+                        'map_revision_selected',
+                        `Loaded read-only map "${opt.title}" (rev ${targetRev.revisionNumber}).`,
+                      ),
+                      ...prev.eventLog,
+                    ].slice(0, 200),
+                  }
+                : prev,
+            );
+          }}
+          capability={activeCapabilityReport}
+          movement={session.movement}
+          collision={session.collision}
+          camera={session.camera}
+          animationState={session.animationState}
+          debug={session.debug}
+          visualFrame={visualFrame}
+          pointEvalSummary={pointEval}
+          depthDebug={depthDebug}
+          eventLog={session.eventLog}
+          onMovementChange={(patch) =>
+            setSession((prev) =>
+              prev ? { ...prev, movement: { ...prev.movement, ...patch } } : prev,
+            )
+          }
+          onCollisionChange={(patch) =>
+            setSession((prev) => {
+              if (!prev) return prev;
+              const logChanged =
+                patch.collisionEnabled !== undefined &&
+                patch.collisionEnabled !== prev.collision.collisionEnabled;
+              return {
+                ...prev,
+                collision: { ...prev.collision, ...patch },
+                eventLog: logChanged
+                  ? [
+                      makeClientEvent(
+                        'collision_mode_changed',
+                        patch.collisionEnabled
+                          ? 'Collision enforcement enabled.'
+                          : 'Collision disabled (diagnostic pass-through mode).',
+                      ),
+                      ...prev.eventLog,
+                    ].slice(0, 200)
+                  : prev.eventLog,
+              };
+            })
+          }
+          onCameraChange={(patch) =>
+            setSession((prev) =>
+              prev ? { ...prev, camera: { ...prev.camera, ...patch } } : prev,
+            )
+          }
+          onResetCamera={() =>
+            setSession((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    camera: {
+                      ...prev.camera,
+                      mode: 'follow',
+                      zoom: 1.5,
+                      freeCenterX: prev.movement.worldX,
+                      freeCenterY: prev.movement.worldY,
+                    },
+                  }
+                : prev,
+            )
+          }
+          onAnimationChange={(patch) =>
+            setSession((prev) => {
+              if (!prev) return prev;
+              let nextLog = prev.eventLog;
+              if (
+                patch.isPlaying !== undefined &&
+                patch.isPlaying !== prev.animationState.isPlaying
+              ) {
+                nextLog = [
+                  makeClientEvent(
+                    patch.isPlaying ? 'animation_started' : 'animation_stopped',
+                    patch.isPlaying
+                      ? `Started M4 animation playback (${prev.animationState.selectedCategory}).`
+                      : 'Paused M4 animation playback.',
+                  ),
+                  ...nextLog,
+                ].slice(0, 200);
+              }
+              return {
+                ...prev,
+                animationState: { ...prev.animationState, ...patch },
+                eventLog: nextLog,
+              };
+            })
+          }
+          onStepAnimationFrame={(delta) => {
+            const count = visualFrame?.frameCount ?? 0;
+            if (count <= 0) return;
+            setSession((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    animationState: {
+                      ...prev.animationState,
+                      isPlaying: false,
+                      manualFrameIndex:
+                        (((prev.animationState.manualFrameIndex + delta) % count) + count) %
+                        count,
+                    },
+                  }
+                : prev,
+            );
+          }}
+          onSelectDirection={(dirId) =>
+            setSession((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    movement: { ...prev.movement, facingDirectionId: dirId },
+                    eventLog: [
+                      makeClientEvent(
+                        'direction_changed',
+                        `Manually switched facing direction to ${dirId}.`,
+                      ),
+                      ...prev.eventLog,
+                    ].slice(0, 200),
+                  }
+                : prev,
+            )
+          }
+          onDebugChange={(patch) =>
+            setSession((prev) =>
+              prev ? { ...prev, debug: { ...prev.debug, ...patch } } : prev,
+            )
+          }
+          onClearEventLog={() =>
+            setSession((prev) => (prev ? { ...prev, eventLog: [] } : prev))
+          }
+        />
+      </div>
+    </div>
+  );
+}

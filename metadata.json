@@ -1,0 +1,6 @@
+{
+  "name": "RPG Development Generation 2",
+  "description": "Modular 2D anime-inspired RPG Workshop and Universal RPG Asset Library foundation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
