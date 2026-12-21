@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { RefreshCw, RotateCcw, Save } from 'lucide-react';
+import { Columns2, Maximize2, RefreshCw, RotateCcw, Save, Square } from 'lucide-react';
 import {
   DEFAULT_PLAYGROUND_SESSION_ID,
   type PlaygroundDepthDebugSummary,
@@ -25,9 +25,21 @@ import { CapabilityInspectorCard } from './CapabilityInspectorCard.tsx';
 import { CharacterSelectorPanel } from './CharacterSelectorPanel.tsx';
 import { PlaygroundCanvas } from './PlaygroundCanvas.tsx';
 import { PlaygroundControlsPanels } from './PlaygroundControlsPanels.tsx';
+import {
+  PLAYGROUND_DISPLAY_MODES,
+  type PlaygroundDisplayMode,
+  exitFullscreenSafe,
+  getDefaultInspectorOpenForMode,
+  isEscapeKeyExitEligible,
+  requestFullscreenSafe,
+  resolveExitImmersiveMode,
+  shouldRequestBrowserFullscreen,
+} from './displayModes.ts';
 
 export interface CharacterPlaygroundProps {
   libraryRefreshSignal?: number;
+  isActive?: boolean;
+  onDisplayModeChange?: (mode: PlaygroundDisplayMode) => void;
 }
 
 function makeClientEvent(kind: PlaygroundEventKind, message: string) {
@@ -39,7 +51,11 @@ function makeClientEvent(kind: PlaygroundEventKind, message: string) {
   };
 }
 
-export function CharacterPlayground({ libraryRefreshSignal = 0 }: CharacterPlaygroundProps) {
+export function CharacterPlayground({
+  libraryRefreshSignal = 0,
+  isActive = true,
+  onDisplayModeChange,
+}: CharacterPlaygroundProps) {
   const [characters, setCharacters] = useState<PlaygroundCatalogCharacterEntry[]>([]);
   const [maps, setMaps] = useState<PlaygroundCatalogMapOption[]>([]);
   const [definitionsLookup, setDefinitionsLookup] = useState<MapDefinitionsLookup>({
@@ -57,10 +73,169 @@ export function CharacterPlayground({ libraryRefreshSignal = 0 }: CharacterPlayg
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [depthDebug, setDepthDebug] = useState<PlaygroundDepthDebugSummary | null>(null);
   const [animElapsedMs, setAnimElapsedMs] = useState(0);
+  const [displayMode, setDisplayModeState] = useState<PlaygroundDisplayMode>('standard');
+  const [isInspectorOpen, setIsInspectorOpen] = useState(true);
+  const [fullscreenFallbackActive, setFullscreenFallbackActive] = useState(false);
+
+  const playgroundRootRef = useRef<HTMLDivElement | null>(null);
+  const displayModeRef = useRef<PlaygroundDisplayMode>('standard');
+  const preImmersiveModeRef = useRef<Exclude<PlaygroundDisplayMode, 'immersive'>>('standard');
+  const enteredBrowserFullscreenRef = useRef(false);
+  const onDisplayModeChangeRef = useRef(onDisplayModeChange);
+  onDisplayModeChangeRef.current = onDisplayModeChange;
+  displayModeRef.current = displayMode;
 
   const inputVectorRef = useRef<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
   const lastBlockedKeyRef = useRef<string | null>(null);
   const requestedBlobsRef = useRef<Set<string>>(new Set());
+
+  const applyDisplayMode = useCallback(
+    (nextMode: PlaygroundDisplayMode, options?: { syncFullscreen?: boolean }) => {
+      const syncFullscreen = options?.syncFullscreen ?? true;
+      const prevMode = displayModeRef.current;
+
+      if (prevMode !== 'immersive' && nextMode === 'immersive') {
+        preImmersiveModeRef.current = prevMode;
+      }
+
+      displayModeRef.current = nextMode;
+      setDisplayModeState(nextMode);
+      setIsInspectorOpen(getDefaultInspectorOpenForMode(nextMode));
+      onDisplayModeChangeRef.current?.(nextMode);
+
+      if (!syncFullscreen) {
+        if (nextMode !== 'immersive') {
+          enteredBrowserFullscreenRef.current = false;
+          setFullscreenFallbackActive(false);
+        }
+        return;
+      }
+
+      if (shouldRequestBrowserFullscreen(prevMode, nextMode)) {
+        setFullscreenFallbackActive(false);
+        void requestFullscreenSafe(playgroundRootRef.current).then((entered) => {
+          if (displayModeRef.current !== 'immersive') {
+            if (entered) {
+              void exitFullscreenSafe();
+            }
+            return;
+          }
+          enteredBrowserFullscreenRef.current = entered;
+          setFullscreenFallbackActive(!entered);
+        });
+      } else if (prevMode === 'immersive' && nextMode !== 'immersive') {
+        enteredBrowserFullscreenRef.current = false;
+        setFullscreenFallbackActive(false);
+        void exitFullscreenSafe();
+      }
+    },
+    [],
+  );
+
+  const handleExitImmersive = useCallback(() => {
+    const targetMode = resolveExitImmersiveMode(preImmersiveModeRef.current);
+    applyDisplayMode(targetMode);
+  }, [applyDisplayMode]);
+
+  useEffect(() => {
+    const onFullscreenChange = () => {
+      const hasFullscreenElement =
+        typeof document !== 'undefined' && Boolean(document.fullscreenElement);
+      if (
+        !hasFullscreenElement &&
+        enteredBrowserFullscreenRef.current &&
+        displayModeRef.current === 'immersive'
+      ) {
+        enteredBrowserFullscreenRef.current = false;
+        setFullscreenFallbackActive(false);
+        const targetMode = resolveExitImmersiveMode(preImmersiveModeRef.current);
+        displayModeRef.current = targetMode;
+        setDisplayModeState(targetMode);
+        setIsInspectorOpen(getDefaultInspectorOpenForMode(targetMode));
+        onDisplayModeChangeRef.current?.(targetMode);
+      }
+    };
+
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    return () => document.removeEventListener('fullscreenchange', onFullscreenChange);
+  }, []);
+
+  useEffect(() => {
+    const onWindowKeyDown = (event: KeyboardEvent) => {
+      if (
+        isEscapeKeyExitEligible({
+          key: event.key,
+          isPlaygroundActive: isActive,
+          displayMode: displayModeRef.current,
+          defaultPrevented: event.defaultPrevented,
+        })
+      ) {
+        event.preventDefault();
+        handleExitImmersive();
+      }
+    };
+
+    window.addEventListener('keydown', onWindowKeyDown);
+    return () => window.removeEventListener('keydown', onWindowKeyDown);
+  }, [isActive, handleExitImmersive]);
+
+  // If the user navigates away via browser history while immersive is active, exit immersive cleanly
+  // so other workspaces always show header/nav and returning never auto-enters immersive mode.
+  useEffect(() => {
+    if (!isActive && displayModeRef.current === 'immersive') {
+      const targetMode = resolveExitImmersiveMode(preImmersiveModeRef.current);
+      applyDisplayMode(targetMode);
+    }
+  }, [isActive, applyDisplayMode]);
+
+  const handleCenterCharacter = useCallback(() => {
+    setSession((prev) =>
+      prev
+        ? {
+            ...prev,
+            camera: {
+              ...prev.camera,
+              mode: 'follow',
+              freeCenterX: prev.movement.worldX,
+              freeCenterY: prev.movement.worldY,
+            },
+          }
+        : prev,
+    );
+  }, []);
+
+  const handleToggleGrid = useCallback(() => {
+    setSession((prev) => {
+      if (!prev) return prev;
+      const nextGrid = !(prev.debug.showDebugOverlay && prev.debug.showTileGrid);
+      return {
+        ...prev,
+        debug: {
+          ...prev.debug,
+          showDebugOverlay: nextGrid ? true : prev.debug.showDebugOverlay,
+          showTileGrid: nextGrid,
+        },
+      };
+    });
+  }, []);
+
+  const handleToggleDepthOverlay = useCallback(() => {
+    setSession((prev) =>
+      prev
+        ? {
+            ...prev,
+            debug: {
+              ...prev.debug,
+              showDebugOverlay: !prev.debug.showDebugOverlay,
+            },
+          }
+        : prev,
+    );
+  }, []);
+
+  const handleToggleInspector = useCallback(() => {
+    setIsInspectorOpen((prev) => !prev);
+  }, []);
 
   const fallbackBaseline = useMemo(
     () => buildSmallRiversideHomesteadBlueprint(),
@@ -438,11 +613,43 @@ export function CharacterPlayground({ libraryRefreshSignal = 0 }: CharacterPlayg
     );
   }
 
+  const isImmersive = displayMode === 'immersive';
+  const isExpanded = displayMode === 'expanded';
+  const isStandard = displayMode === 'standard';
+
+  const gridLayoutClass = isImmersive
+    ? 'relative flex-1 min-h-0 min-w-0 flex flex-col'
+    : isExpanded
+      ? isInspectorOpen
+        ? 'grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_330px] gap-4 items-start'
+        : 'grid grid-cols-1 gap-4 items-start'
+      : isInspectorOpen
+        ? 'grid grid-cols-1 xl:grid-cols-[310px_minmax(0,1fr)_330px] gap-4 items-start'
+        : 'grid grid-cols-1 xl:grid-cols-[310px_minmax(0,1fr)] gap-4 items-start';
+
   return (
-    <div className="space-y-4">
-      {/* Dedicated Top Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3.5">
-        <div className="space-y-1">
+    <div
+      ref={playgroundRootRef}
+      data-playground-display-mode={displayMode}
+      className={
+        isImmersive
+          ? 'fixed inset-0 z-40 flex h-[100dvh] w-screen max-w-none flex-col overflow-hidden bg-[#070b12]'
+          : isExpanded
+            ? 'space-y-3'
+            : 'space-y-4'
+      }
+    >
+      {/* Dedicated Top Bar (hidden in Immersive mode) */}
+      <div
+        className={
+          isImmersive
+            ? 'hidden'
+            : `flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 ${
+                isExpanded ? 'pb-2.5' : 'pb-3.5'
+              }`
+        }
+      >
+        <div className={isExpanded ? 'space-y-0.5' : 'space-y-1'}>
           <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
             <span>Dedicated Test Bench</span>
             <span>·</span>
@@ -450,16 +657,57 @@ export function CharacterPlayground({ libraryRefreshSignal = 0 }: CharacterPlayg
               Map: {session.mapPin.title} (rev {session.mapPin.revisionNumber})
             </span>
           </div>
-          <h1 className="text-2xl font-semibold tracking-tight text-white">
+          <h1
+            className={`font-semibold tracking-tight text-white ${
+              isExpanded ? 'text-xl' : 'text-2xl'
+            }`}
+          >
             Character Playground
           </h1>
-          <p className="text-xs text-slate-300">
-            Test Library characters in an interactive 2.5D environment using exact immutable
-            versions, real M4 animations, and honest capability inspection.
-          </p>
+          {!isExpanded && (
+            <p className="text-xs text-slate-300">
+              Test Library characters in an interactive 2.5D environment using exact immutable
+              versions, real M4 animations, and honest capability inspection.
+            </p>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {/* Adaptive Display Mode Selector */}
+          <div
+            role="group"
+            aria-label="Character Playground display mode"
+            className="flex items-center rounded-lg border border-slate-700 bg-[#0d121c] p-0.5"
+          >
+            {PLAYGROUND_DISPLAY_MODES.map((mode) => {
+              const active = displayMode === mode.id;
+              const Icon =
+                mode.id === 'standard'
+                  ? Square
+                  : mode.id === 'expanded'
+                    ? Columns2
+                    : Maximize2;
+              return (
+                <button
+                  key={mode.id}
+                  type="button"
+                  aria-pressed={active}
+                  title={mode.description}
+                  onClick={() => applyDisplayMode(mode.id)}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-indigo-400 ${
+                    active
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5 shrink-0" />
+                  <span className="hidden sm:inline">{mode.shortLabel}</span>
+                  <span className="sr-only sm:hidden">{mode.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
           <button
             type="button"
             onClick={() => void loadWorkspace()}
@@ -492,8 +740,8 @@ export function CharacterPlayground({ libraryRefreshSignal = 0 }: CharacterPlayg
         </div>
       </div>
 
-      {/* Banners */}
-      {errorMessage && (
+      {/* Banners (hidden in Immersive mode) */}
+      {!isImmersive && errorMessage && (
         <div
           role="alert"
           className="rounded-lg border border-rose-500/40 bg-rose-950/30 px-4 py-2 text-xs text-rose-200"
@@ -502,7 +750,7 @@ export function CharacterPlayground({ libraryRefreshSignal = 0 }: CharacterPlayg
         </div>
       )}
 
-      {dependencyReport && !dependencyReport.valid && (
+      {!isImmersive && dependencyReport && !dependencyReport.valid && (
         <div
           role="alert"
           className="rounded-lg border border-amber-500/40 bg-amber-950/30 px-4 py-2 text-xs text-amber-200"
@@ -511,16 +759,16 @@ export function CharacterPlayground({ libraryRefreshSignal = 0 }: CharacterPlayg
         </div>
       )}
 
-      {statusMessage && (
+      {!isImmersive && statusMessage && (
         <div className="rounded-lg border border-emerald-500/30 bg-emerald-950/20 px-4 py-2 text-xs text-emerald-200">
           {statusMessage}
         </div>
       )}
 
-      {/* Independent 3-Column Test-Bench Layout */}
-      <div className="grid grid-cols-1 xl:grid-cols-[310px_minmax(0,1fr)_330px] gap-4 items-start">
+      {/* Independent 3-Column Test-Bench Layout (children remain mounted across mode changes) */}
+      <div className={gridLayoutClass}>
         {/* Left Column: Library Character Selector + Capability Inspector */}
-        <div className="space-y-4">
+        <div className={isStandard ? 'space-y-4 min-w-0' : 'hidden'}>
           <CharacterSelectorPanel
             characters={characters}
             selectedPin={session.characterPin}
@@ -756,12 +1004,31 @@ export function CharacterPlayground({ libraryRefreshSignal = 0 }: CharacterPlayg
             });
           }}
           onDepthDebugChange={setDepthDebug}
+          displayMode={displayMode}
+          isInspectorOpen={isInspectorOpen}
+          fullscreenFallbackActive={fullscreenFallbackActive}
+          onDisplayModeChange={applyDisplayMode}
+          onExitImmersive={handleExitImmersive}
+          onCenterCharacter={handleCenterCharacter}
+          onToggleGrid={handleToggleGrid}
+          onToggleDepthOverlay={handleToggleDepthOverlay}
+          onToggleInspector={handleToggleInspector}
         />
 
         {/* Right Column: Inspector Controls, Animation Playback, Camera, Debug & Event Log */}
-        <PlaygroundControlsPanels
-          maps={maps}
-          mapPin={session.mapPin}
+        <div
+          className={
+            !isInspectorOpen
+              ? 'hidden'
+              : isImmersive
+                ? 'fixed top-16 right-2 bottom-16 sm:top-[68px] sm:right-3 sm:bottom-[68px] z-30 w-[min(340px,calc(100vw-1rem))] max-w-[calc(100vw-1rem)] flex flex-col'
+                : 'min-w-0'
+          }
+        >
+          <PlaygroundControlsPanels
+            compactOverlay={isImmersive}
+            maps={maps}
+            mapPin={session.mapPin}
           onSelectMapRevision={(opt, revisionId) => {
             const targetRev =
               opt.revisions.find((r) => r.revisionId === revisionId) ??
@@ -928,7 +1195,8 @@ export function CharacterPlayground({ libraryRefreshSignal = 0 }: CharacterPlayg
           onClearEventLog={() =>
             setSession((prev) => (prev ? { ...prev, eventLog: [] } : prev))
           }
-        />
+          />
+        </div>
       </div>
     </div>
   );

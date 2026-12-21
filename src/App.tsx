@@ -9,7 +9,11 @@ import { AnimationQAStudio } from './components/animation-qa/index.ts';
 import { AnimationShowcaseStudio } from './components/animation-showcase/index.ts';
 import { AnimationStudio } from './components/animation-studio/index.ts';
 import { ArtworkStudio, type CreateImportTab } from './components/artwork-studio/index.ts';
-import { CharacterPlayground } from './components/character-playground/index.ts';
+import {
+  CharacterPlayground,
+  type PlaygroundDisplayMode,
+  shouldHideAppChromeForPlayground,
+} from './components/character-playground/index.ts';
 import { DirectionalSpriteStudio } from './components/directional-sprite/index.ts';
 import { EnvironmentStudio } from './components/environment-studio/index.ts';
 import { LayerStudio } from './components/layer-studio/index.ts';
@@ -45,11 +49,27 @@ export default function App() {
   const [libraryRefreshNonce, setLibraryRefreshNonce] = useState(0);
   const [studioRestoreNonce, setStudioRestoreNonce] = useState(0);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
+  const [playgroundDisplayMode, setPlaygroundDisplayMode] =
+    useState<PlaygroundDisplayMode>('standard');
   const menuButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const closeDrawer = useCallback(() => {
     setIsDrawerOpen(false);
   }, []);
+
+  const handlePlaygroundDisplayModeChange = useCallback((mode: PlaygroundDisplayMode) => {
+    setPlaygroundDisplayMode(mode);
+    if (mode === 'immersive') {
+      setIsDrawerOpen(false);
+    }
+  }, []);
+
+  const hideAppChrome = shouldHideAppChromeForPlayground(
+    playgroundDisplayMode,
+    activeSection === 'character_playground',
+  );
+  const isPlaygroundExpanded =
+    activeSection === 'character_playground' && playgroundDisplayMode === 'expanded';
 
   const setActiveSection = (section: StudioSection) => {
     setActiveSectionState(section);
@@ -95,10 +115,11 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#0b0f17] text-slate-100">
-      <header
-        inert={isDrawerOpen}
-        className="sticky top-0 z-30 border-b border-slate-800/90 bg-[#0d121c]/95 backdrop-blur-sm"
-      >
+      <div className={hideAppChrome ? 'hidden' : undefined} aria-hidden={hideAppChrome || undefined}>
+        <header
+          inert={isDrawerOpen}
+          className="sticky top-0 z-30 border-b border-slate-800/90 bg-[#0d121c]/95 backdrop-blur-sm"
+        >
         <div className="mx-auto flex h-[57px] max-w-[1440px] items-center justify-between gap-3 px-3 sm:px-5">
           <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
             <button
@@ -150,16 +171,25 @@ export default function App() {
         </div>
       </header>
 
-      <NavigationDrawer
-        id="workspace-navigation-drawer"
-        isOpen={isDrawerOpen}
-        activeSection={activeSection}
-        onClose={closeDrawer}
-        onSelectSection={setActiveSection}
-        returnFocusRef={menuButtonRef}
-      />
+        <NavigationDrawer
+          id="workspace-navigation-drawer"
+          isOpen={isDrawerOpen}
+          activeSection={activeSection}
+          onClose={closeDrawer}
+          onSelectSection={setActiveSection}
+          returnFocusRef={menuButtonRef}
+        />
+      </div>
 
-      <main inert={isDrawerOpen} className="mx-auto max-w-7xl px-5 sm:px-6 py-8">
+      <main inert={isDrawerOpen}
+        className={
+          hideAppChrome
+            ? 'w-full max-w-none p-0'
+            : isPlaygroundExpanded
+              ? 'mx-auto w-full max-w-[1920px] px-3 sm:px-5 py-4'
+              : 'mx-auto max-w-7xl px-5 sm:px-6 py-8'
+        }
+      >
         <div className={activeSection === 'artwork_studio' ? 'block' : 'hidden'}>
           <ArtworkStudio
             key={studioRestoreNonce}
@@ -218,6 +248,8 @@ export default function App() {
           <CharacterPlayground
             key={`playground-${studioRestoreNonce}`}
             libraryRefreshSignal={libraryRefreshNonce}
+            isActive={activeSection === 'character_playground'}
+            onDisplayModeChange={handlePlaygroundDisplayModeChange}
           />
         </div>
 

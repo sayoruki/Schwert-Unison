@@ -5,15 +5,22 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  Columns2,
   Compass,
+  Crosshair,
+  Eye,
   Focus,
   Grid3x3,
   Layers,
+  Maximize2,
   Minus,
+  PanelRight,
   Pause,
   Play,
   Plus,
   RotateCcw,
+  Square,
+  X,
 } from 'lucide-react';
 import {
   type PlaygroundDepthDebugSummary,
@@ -29,6 +36,14 @@ import type {
 } from '../../character-playground/index.ts';
 import type { MapDefinitionsLookup, MapRevision } from '../../environment-studio/index.ts';
 import type { PixelBuffer } from '../../pixel-editor/index.ts';
+import {
+  type FittedCanvasSize,
+  PLAYGROUND_DISPLAY_MODES,
+  PLAYGROUND_LOGICAL_HEIGHT,
+  PLAYGROUND_LOGICAL_WIDTH,
+  type PlaygroundDisplayMode,
+  computeFittedCanvasSize,
+} from './displayModes.ts';
 
 export interface PlaygroundCanvasProps {
   mapRevision: MapRevision;
@@ -50,10 +65,19 @@ export interface PlaygroundCanvasProps {
   onKeyVectorChange: (dx: number, dy: number) => void;
   onStepNudge: (dx: number, dy: number) => void;
   onDepthDebugChange?: (summary: PlaygroundDepthDebugSummary) => void;
+  displayMode?: PlaygroundDisplayMode;
+  isInspectorOpen?: boolean;
+  fullscreenFallbackActive?: boolean;
+  onDisplayModeChange?: (mode: PlaygroundDisplayMode) => void;
+  onExitImmersive?: () => void;
+  onCenterCharacter?: () => void;
+  onToggleGrid?: () => void;
+  onToggleDepthOverlay?: () => void;
+  onToggleInspector?: () => void;
 }
 
-const VIEW_W = 800;
-const VIEW_H = 540;
+const VIEW_W = PLAYGROUND_LOGICAL_WIDTH;
+const VIEW_H = PLAYGROUND_LOGICAL_HEIGHT;
 const ZOOM_STEPS = [0.5, 1, 1.5, 2, 3, 4] as const;
 
 function bufferToOffscreenCanvas(buf: PixelBuffer): HTMLCanvasElement {
@@ -108,8 +132,18 @@ export function PlaygroundCanvas({
   onKeyVectorChange,
   onStepNudge,
   onDepthDebugChange,
+  displayMode = 'standard',
+  isInspectorOpen = true,
+  fullscreenFallbackActive = false,
+  onDisplayModeChange,
+  onExitImmersive,
+  onCenterCharacter,
+  onToggleGrid,
+  onToggleDepthOverlay,
+  onToggleInspector,
 }: PlaygroundCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const canvasHostRef = useRef<HTMLDivElement | null>(null);
   const stageContainerRef = useRef<HTMLDivElement | null>(null);
   const pressedKeysRef = useRef<Set<string>>(new Set());
   const cameraCenterRef = useRef<{ x: number; y: number } | null>(null);
@@ -117,12 +151,61 @@ export function PlaygroundCanvas({
   onDepthDebugChangeRef.current = onDepthDebugChange;
   const lastDepthDebugSigRef = useRef<string>('');
   const [stageFocused, setStageFocused] = useState(false);
+  const [fittedCanvasSize, setFittedCanvasSize] = useState<FittedCanvasSize | null>(null);
   const [panDrag, setPanDrag] = useState<{
     startMouseX: number;
     startMouseY: number;
     startCenterX: number;
     startCenterY: number;
   } | null>(null);
+
+  useEffect(() => {
+    if (displayMode === 'standard') {
+      setFittedCanvasSize(null);
+      return;
+    }
+
+    const measureHost = () => {
+      const host = canvasHostRef.current;
+      if (!host) return;
+      const cs = window.getComputedStyle(host);
+      const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+      const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+      const availW = Math.max(0, host.clientWidth - padX);
+      const availH =
+        displayMode === 'immersive'
+          ? Math.max(0, host.clientHeight - padY)
+          : Math.max(200, window.innerHeight - 230);
+
+      const next = computeFittedCanvasSize({
+        availableWidth: availW,
+        availableHeight: availH,
+        logicalWidth: VIEW_W,
+        logicalHeight: VIEW_H,
+      });
+
+      if (next.width > 0 && next.height > 0) {
+        setFittedCanvasSize((prev) =>
+          prev && prev.width === next.width && prev.height === next.height ? prev : next,
+        );
+      }
+    };
+
+    measureHost();
+    const host = canvasHostRef.current;
+    const ro =
+      typeof ResizeObserver !== 'undefined' && host
+        ? new ResizeObserver(() => measureHost())
+        : null;
+    if (ro && host) {
+      ro.observe(host);
+    }
+    window.addEventListener('resize', measureHost);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', measureHost);
+    };
+  }, [displayMode, isInspectorOpen]);
 
   const offscreenCache = useMemo(() => {
     const map = new Map<string, HTMLCanvasElement>();
@@ -576,8 +659,11 @@ export function PlaygroundCanvas({
 
   const handleMouseMove = (event: React.MouseEvent<HTMLCanvasElement>) => {
     if (!panDrag) return;
-    const dxWorld = (event.clientX - panDrag.startMouseX) / cameraTransform.zoom;
-    const dyWorld = (event.clientY - panDrag.startMouseY) / cameraTransform.zoom;
+    const rect = canvasRef.current?.getBoundingClientRect();
+    const cssScaleX = rect && rect.width > 0 ? rect.width / VIEW_W : 1;
+    const cssScaleY = rect && rect.height > 0 ? rect.height / VIEW_H : 1;
+    const dxWorld = (event.clientX - panDrag.startMouseX) / (cssScaleX * cameraTransform.zoom);
+    const dyWorld = (event.clientY - panDrag.startMouseY) / (cssScaleY * cameraTransform.zoom);
     if (camera.mode !== 'free') {
       onCameraModeChange('free');
     }
@@ -591,131 +677,414 @@ export function PlaygroundCanvas({
     setPanDrag(null);
   };
 
+  const isImmersive = displayMode === 'immersive';
+  const isExpanded = displayMode === 'expanded';
+  const isGridVisible = debug.showDebugOverlay && debug.showTileGrid;
+  const isDepthOverlayVisible = debug.showDebugOverlay;
+
+  const zoomOut = () => {
+    const idx = ZOOM_STEPS.findIndex((s) => s >= camera.zoom);
+    onZoomChange(ZOOM_STEPS[Math.max(0, (idx === -1 ? 1 : idx) - 1)]);
+  };
+
+  const zoomIn = () => {
+    const idx = ZOOM_STEPS.findIndex((s) => s > camera.zoom);
+    onZoomChange(
+      idx === -1 ? ZOOM_STEPS[ZOOM_STEPS.length - 1] : ZOOM_STEPS[idx],
+    );
+  };
+
   return (
     <div
       ref={stageContainerRef}
       tabIndex={0}
+      data-display-mode={displayMode}
       aria-label="Character Playground Interactive Stage"
       onFocus={() => setStageFocused(true)}
       onBlur={handleBlur}
       onKeyDown={handleKeyDown}
       onKeyUp={handleKeyUp}
-      className={`rounded-xl border bg-[#0d121c] outline-none transition-colors ${
-        stageFocused ? 'border-indigo-500/80' : 'border-slate-800'
+      className={`outline-none transition-colors ${
+        isImmersive
+          ? 'flex h-full w-full min-h-0 min-w-0 flex-col bg-[#070b12] overflow-hidden'
+          : `rounded-xl border bg-[#0d121c] min-w-0 ${
+              stageFocused ? 'border-indigo-500/80' : 'border-slate-800'
+            }`
       }`}
     >
-      {/* Top Stage Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-3.5 py-2.5 text-xs">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            onClick={onToggleTesting}
-            className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium whitespace-nowrap ${
-              movement.testingEnabled
-                ? 'bg-emerald-600 text-white hover:bg-emerald-500'
-                : 'border border-slate-700 bg-slate-900 text-slate-300 hover:text-white'
-            }`}
-          >
-            {movement.testingEnabled ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
-            <span>{movement.testingEnabled ? 'Testing Active' : 'Testing Stopped'}</span>
-          </button>
+      {/* Top Stage Toolbar (Standard / Expanded) OR Floating Control Bar (Immersive) */}
+      {isImmersive ? (
+        <div
+          role="toolbar"
+          aria-label="Immersive playground floating controls"
+          className="relative z-20 shrink-0 px-1.5 pt-1.5 sm:px-2 sm:pt-1.5"
+        >
+          <div className="mx-auto flex max-w-full flex-wrap items-center justify-between gap-1.5 rounded-lg border border-slate-700/80 bg-[#0d121c]/92 px-2 py-1 text-xs shadow-xl backdrop-blur-md">
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+              <button
+                type="button"
+                onClick={onExitImmersive ?? (() => onDisplayModeChange?.('standard'))}
+                aria-label="Exit immersive full screen"
+                title="Exit immersive full screen (Esc)"
+                className="inline-flex items-center gap-1 rounded-lg bg-rose-600/90 px-2.5 py-1.5 font-semibold text-white hover:bg-rose-500 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-rose-300"
+              >
+                <X className="h-3.5 w-3.5 shrink-0" />
+                <span>Exit</span>
+                <span className="hidden md:inline text-[10px] font-normal text-rose-100/90">
+                  (Esc)
+                </span>
+              </button>
 
-          <button
-            type="button"
-            onClick={onTogglePause}
-            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 font-medium whitespace-nowrap ${
-              movement.paused
-                ? 'border-amber-500/50 bg-amber-950/40 text-amber-200'
-                : 'border-slate-700 bg-slate-900 text-slate-300 hover:text-white'
-            }`}
-          >
-            <span>{movement.paused ? 'Resume' : 'Pause'}</span>
-          </button>
+              {onDisplayModeChange && (
+                <div
+                  role="group"
+                  aria-label="Display mode"
+                  className="flex items-center rounded-lg border border-slate-700/80 bg-slate-950/70 p-0.5"
+                >
+                  {PLAYGROUND_DISPLAY_MODES.map((mode) => {
+                    const active = displayMode === mode.id;
+                    const Icon =
+                      mode.id === 'standard'
+                        ? Square
+                        : mode.id === 'expanded'
+                          ? Columns2
+                          : Maximize2;
+                    return (
+                      <button
+                        key={mode.id}
+                        type="button"
+                        aria-pressed={active}
+                        aria-label={mode.label}
+                        title={mode.description}
+                        onClick={() => onDisplayModeChange(mode.id)}
+                        className={`inline-flex items-center gap-1 rounded-md px-1.5 sm:px-2 py-1 text-[11px] font-medium whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-indigo-400 ${
+                          active
+                            ? 'bg-indigo-600 text-white'
+                            : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+                        }`}
+                      >
+                        <Icon className="h-3 w-3 shrink-0" />
+                        <span className="hidden lg:inline">{mode.shortLabel}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
 
-          <button
-            type="button"
-            onClick={onResetToSpawn}
-            className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-slate-200 hover:bg-slate-800 whitespace-nowrap"
-          >
-            <RotateCcw className="h-3 w-3" />
-            <span>Reset Spawn</span>
-          </button>
+              {fullscreenFallbackActive && (
+                <span className="hidden xl:inline text-[10px] text-amber-200/90 whitespace-nowrap">
+                  Viewport fullscreen fallback
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1">
+              <div className="flex items-center rounded-lg border border-slate-700 bg-slate-900 p-0.5">
+                <button
+                  type="button"
+                  aria-label="Zoom out playground camera"
+                  title="Zoom out"
+                  onClick={zoomOut}
+                  className="p-1 text-slate-300 hover:text-white"
+                >
+                  <Minus className="h-3.5 w-3.5" />
+                </button>
+                <span className="px-1.5 font-mono tabular-nums text-[11px] text-white">
+                  {camera.zoom}×
+                </span>
+                <button
+                  type="button"
+                  aria-label="Zoom in playground camera"
+                  title="Zoom in"
+                  onClick={zoomIn}
+                  className="p-1 text-slate-300 hover:text-white"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              {onCenterCharacter && (
+                <button
+                  type="button"
+                  onClick={onCenterCharacter}
+                  aria-label="Center character"
+                  title="Center camera on character"
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-200 hover:bg-slate-800 whitespace-nowrap"
+                >
+                  <Crosshair className="h-3.5 w-3.5 shrink-0" />
+                  <span className="hidden sm:inline">Center</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={onResetCamera}
+                aria-label="Reset camera"
+                title="Reset camera to default zoom and follow"
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-200 hover:bg-slate-800 whitespace-nowrap"
+              >
+                <Compass className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden md:inline">Reset</span>
+              </button>
+
+              {onToggleGrid && (
+                <button
+                  type="button"
+                  aria-pressed={isGridVisible}
+                  aria-label="Toggle tile grid"
+                  title="Toggle tile grid visibility"
+                  onClick={onToggleGrid}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] whitespace-nowrap ${
+                    isGridVisible
+                      ? 'border-indigo-500/80 bg-indigo-600/80 text-white'
+                      : 'border-slate-700 bg-slate-900 text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <Grid3x3 className="h-3.5 w-3.5 shrink-0" />
+                  <span className="hidden sm:inline">Grid</span>
+                </button>
+              )}
+
+              {onToggleDepthOverlay && (
+                <button
+                  type="button"
+                  aria-pressed={isDepthOverlayVisible}
+                  aria-label="Toggle depth overlay"
+                  title="Toggle depth and debug overlay visibility"
+                  onClick={onToggleDepthOverlay}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] whitespace-nowrap ${
+                    isDepthOverlayVisible
+                      ? 'border-emerald-500/70 bg-emerald-600/80 text-white'
+                      : 'border-slate-700 bg-slate-900 text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <Eye className="h-3.5 w-3.5 shrink-0" />
+                  <span className="hidden sm:inline">Depth</span>
+                </button>
+              )}
+
+              {onToggleInspector && (
+                <button
+                  type="button"
+                  aria-pressed={isInspectorOpen}
+                  aria-label="Toggle inspector"
+                  title="Toggle Character Playground inspector panel"
+                  onClick={onToggleInspector}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] whitespace-nowrap ${
+                    isInspectorOpen
+                      ? 'border-indigo-500/80 bg-indigo-600 text-white'
+                      : 'border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800'
+                  }`}
+                >
+                  <PanelRight className="h-3.5 w-3.5 shrink-0" />
+                  <span className="hidden sm:inline">Inspector</span>
+                </button>
+              )}
+            </div>
+          </div>
         </div>
-
-        <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() =>
-              onCameraModeChange(camera.mode === 'follow' ? 'free' : 'follow')
-            }
-            className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium whitespace-nowrap ${
-              camera.mode === 'follow'
-                ? 'bg-indigo-600/80 text-white'
-                : 'border border-slate-700 bg-slate-900 text-slate-200'
-            }`}
-          >
-            <Focus className="h-3.5 w-3.5" />
-            <span>{camera.mode === 'follow' ? 'Camera: Follow' : 'Camera: Free Pan'}</span>
-          </button>
-
-          <div className="flex items-center rounded-lg border border-slate-700 bg-slate-900 p-0.5">
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-3 py-2.5 sm:px-3.5 text-xs">
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              aria-label="Zoom out playground camera"
-              onClick={() => {
-                const idx = ZOOM_STEPS.findIndex((s) => s >= camera.zoom);
-                onZoomChange(ZOOM_STEPS[Math.max(0, (idx === -1 ? 1 : idx) - 1)]);
-              }}
-              className="p-1 text-slate-300 hover:text-white"
+              onClick={onToggleTesting}
+              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium whitespace-nowrap ${
+                movement.testingEnabled
+                  ? 'bg-emerald-600 text-white hover:bg-emerald-500'
+                  : 'border border-slate-700 bg-slate-900 text-slate-300 hover:text-white'
+              }`}
             >
-              <Minus className="h-3.5 w-3.5" />
+              {movement.testingEnabled ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
+              <span>{movement.testingEnabled ? 'Testing Active' : 'Testing Stopped'}</span>
             </button>
-            <span className="px-2 font-mono tabular-nums text-white">{camera.zoom}×</span>
+
             <button
               type="button"
-              aria-label="Zoom in playground camera"
-              onClick={() => {
-                const idx = ZOOM_STEPS.findIndex((s) => s > camera.zoom);
-                onZoomChange(
-                  idx === -1 ? ZOOM_STEPS[ZOOM_STEPS.length - 1] : ZOOM_STEPS[idx],
-                );
-              }}
-              className="p-1 text-slate-300 hover:text-white"
+              onClick={onTogglePause}
+              className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 font-medium whitespace-nowrap ${
+                movement.paused
+                  ? 'border-amber-500/50 bg-amber-950/40 text-amber-200'
+                  : 'border-slate-700 bg-slate-900 text-slate-300 hover:text-white'
+              }`}
             >
-              <Plus className="h-3.5 w-3.5" />
+              <span>{movement.paused ? 'Resume' : 'Pause'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onResetToSpawn}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-slate-200 hover:bg-slate-800 whitespace-nowrap"
+            >
+              <RotateCcw className="h-3 w-3" />
+              <span>Reset Spawn</span>
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={onResetCamera}
-            className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-slate-300 hover:text-white whitespace-nowrap"
-          >
-            <Compass className="h-3 w-3" />
-            <span>Reset Camera</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() =>
+                onCameraModeChange(camera.mode === 'follow' ? 'free' : 'follow')
+              }
+              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium whitespace-nowrap ${
+                camera.mode === 'follow'
+                  ? 'bg-indigo-600/80 text-white'
+                  : 'border border-slate-700 bg-slate-900 text-slate-200'
+              }`}
+            >
+              <Focus className="h-3.5 w-3.5" />
+              <span>{camera.mode === 'follow' ? 'Camera: Follow' : 'Camera: Free Pan'}</span>
+            </button>
+
+            <div className="flex items-center rounded-lg border border-slate-700 bg-slate-900 p-0.5">
+              <button
+                type="button"
+                aria-label="Zoom out playground camera"
+                onClick={zoomOut}
+                className="p-1 text-slate-300 hover:text-white"
+              >
+                <Minus className="h-3.5 w-3.5" />
+              </button>
+              <span className="px-2 font-mono tabular-nums text-white">{camera.zoom}×</span>
+              <button
+                type="button"
+                aria-label="Zoom in playground camera"
+                onClick={zoomIn}
+                className="p-1 text-slate-300 hover:text-white"
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            {onCenterCharacter && (
+              <button
+                type="button"
+                onClick={onCenterCharacter}
+                aria-label="Center character"
+                title="Center camera on character"
+                className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-slate-300 hover:text-white whitespace-nowrap"
+              >
+                <Crosshair className="h-3 w-3" />
+                <span>Center</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={onResetCamera}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-slate-300 hover:text-white whitespace-nowrap"
+            >
+              <Compass className="h-3 w-3" />
+              <span>Reset Camera</span>
+            </button>
+
+            {onToggleGrid && (
+              <button
+                type="button"
+                aria-pressed={isGridVisible}
+                aria-label="Toggle tile grid"
+                title="Toggle tile grid visibility"
+                onClick={onToggleGrid}
+                className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 whitespace-nowrap ${
+                  isGridVisible
+                    ? 'border-indigo-500/80 bg-indigo-600/80 text-white'
+                    : 'border-slate-700 bg-slate-900 text-slate-300 hover:text-white'
+                }`}
+              >
+                <Grid3x3 className="h-3 w-3" />
+                <span>Grid</span>
+              </button>
+            )}
+
+            {onToggleDepthOverlay && (
+              <button
+                type="button"
+                aria-pressed={isDepthOverlayVisible}
+                aria-label="Toggle depth overlay"
+                title="Toggle depth and debug overlay visibility"
+                onClick={onToggleDepthOverlay}
+                className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 whitespace-nowrap ${
+                  isDepthOverlayVisible
+                    ? 'border-emerald-500/70 bg-emerald-600/80 text-white'
+                    : 'border-slate-700 bg-slate-900 text-slate-300 hover:text-white'
+                }`}
+              >
+                <Eye className="h-3 w-3" />
+                <span>Depth</span>
+              </button>
+            )}
+
+            {onToggleInspector && (
+              <button
+                type="button"
+                aria-pressed={isInspectorOpen}
+                aria-label="Toggle inspector"
+                title="Show or hide Character Playground inspector panel"
+                onClick={onToggleInspector}
+                className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 whitespace-nowrap ${
+                  isInspectorOpen
+                    ? 'border-indigo-500/80 bg-indigo-600/80 text-white'
+                    : 'border-slate-700 bg-slate-900 text-slate-300 hover:text-white'
+                }`}
+              >
+                <PanelRight className="h-3 w-3" />
+                <span>Inspector</span>
+              </button>
+            )}
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Interactive Canvas */}
-      <div className="relative bg-[#070b12] p-2">
+      <div
+        ref={canvasHostRef}
+        className={`relative bg-[#070b12] ${
+          isImmersive
+            ? 'flex flex-1 min-h-0 min-w-0 items-center justify-center p-1 sm:p-1.5 overflow-hidden'
+            : 'p-2'
+        }`}
+      >
         <canvas
           ref={canvasRef}
           width={VIEW_W}
           height={VIEW_H}
+          data-logical-width={VIEW_W}
+          data-logical-height={VIEW_H}
+          data-css-width={fittedCanvasSize?.width ?? undefined}
+          data-css-height={fittedCanvasSize?.height ?? undefined}
+          data-presentation-scale={
+            fittedCanvasSize ? fittedCanvasSize.scale.toFixed(3) : undefined
+          }
           onMouseDown={handleMouseDown}
           onMouseMove={handleMouseMove}
           onMouseUp={handleMouseUp}
           onMouseLeave={handleMouseUp}
           onContextMenu={(e) => e.preventDefault()}
-          style={{ imageRendering: 'pixelated' }}
-          className={`w-full h-auto rounded border border-slate-800 ${
-            camera.mode === 'free' ? 'cursor-grab' : 'cursor-crosshair'
-          }`}
+          style={{
+            imageRendering: 'pixelated',
+            ...(fittedCanvasSize && (isImmersive || isExpanded)
+              ? {
+                  width: `${fittedCanvasSize.width}px`,
+                  height: `${fittedCanvasSize.height}px`,
+                }
+              : undefined),
+          }}
+          className={`box-border ${
+            isImmersive
+              ? `block rounded-sm ${fittedCanvasSize ? '' : 'aspect-[800/540] max-h-full max-w-full w-full h-auto'}`
+              : isExpanded
+                ? `mx-auto block rounded border border-slate-800 ${
+                    fittedCanvasSize
+                      ? ''
+                      : 'aspect-[800/540] w-full max-w-full max-h-[calc(100dvh-14.5rem)] h-auto'
+                  }`
+                : 'rounded border border-slate-800 w-full h-auto'
+          } ${camera.mode === 'free' ? 'cursor-grab' : 'cursor-crosshair'}`}
         />
 
-        {!stageFocused && (
-          <div className="pointer-events-none absolute bottom-4 left-4 rounded-md border border-slate-700/80 bg-slate-950/85 px-2.5 py-1 text-[11px] text-slate-300">
+        {!stageFocused && !isImmersive && (
+          <div className="pointer-events-none absolute bottom-4 left-4 right-4 sm:right-auto rounded-md border border-slate-700/80 bg-slate-950/85 px-2.5 py-1 text-[11px] text-slate-300">
             Click stage &amp; use <span className="font-mono text-white">WASD</span> / Arrow keys
             to move · {camera.mode === 'free' ? 'Drag to pan camera' : 'Follow camera locked'}
           </div>
@@ -723,63 +1092,77 @@ export function PlaygroundCanvas({
       </div>
 
       {/* Bottom Stage Telemetry + Accessible On-Screen Step Controls */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 px-3.5 py-2 text-[11px] text-slate-300">
-        <div className="flex flex-wrap items-center gap-3 font-mono tabular-nums">
-          <span>
-            Pos: ({Math.round(movement.worldX)}, {Math.round(movement.worldY)})
-          </span>
-          <span>
-            Tile: ({Math.floor(movement.worldX / mapRevision.gridConfig.tileWidth)},{' '}
-            {Math.floor(movement.worldY / mapRevision.gridConfig.tileHeight)})
-          </span>
-          <span>Tier: {movement.elevationTier}</span>
-          <span>Dir: {movement.facingDirectionId}</span>
-        </div>
+      <div
+        className={
+          isImmersive
+            ? 'relative z-20 shrink-0 px-1.5 pb-1.5 sm:px-2 sm:pb-1.5'
+            : 'border-t border-slate-800 px-3 py-2 sm:px-3.5'
+        }
+      >
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-300 ${
+            isImmersive
+              ? 'rounded-lg border border-slate-700/80 bg-[#0d121c]/90 px-2.5 py-1 backdrop-blur-md shadow-lg'
+              : ''
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono tabular-nums">
+            <span>
+              Pos: ({Math.round(movement.worldX)}, {Math.round(movement.worldY)})
+            </span>
+            <span>
+              Tile: ({Math.floor(movement.worldX / mapRevision.gridConfig.tileWidth)},{' '}
+              {Math.floor(movement.worldY / mapRevision.gridConfig.tileHeight)})
+            </span>
+            <span>Tier: {movement.elevationTier}</span>
+            <span>Dir: {movement.facingDirectionId}</span>
+          </div>
 
-        <div className="flex items-center gap-1">
-          <span className="text-slate-400 mr-1">Nudge:</span>
-          <button
-            type="button"
-            aria-label="Move Left"
-            onClick={() => onStepNudge(-1, 0)}
-            className="rounded border border-slate-700 bg-slate-900 p-1 text-slate-200 hover:bg-slate-800"
-          >
-            <ArrowLeft className="h-3 w-3" />
-          </button>
-          <button
-            type="button"
-            aria-label="Move Up"
-            onClick={() => onStepNudge(0, -1)}
-            className="rounded border border-slate-700 bg-slate-900 p-1 text-slate-200 hover:bg-slate-800"
-          >
-            <ArrowUp className="h-3 w-3" />
-          </button>
-          <button
-            type="button"
-            aria-label="Move Down"
-            onClick={() => onStepNudge(0, 1)}
-            className="rounded border border-slate-700 bg-slate-900 p-1 text-slate-200 hover:bg-slate-800"
-          >
-            <ArrowDown className="h-3 w-3" />
-          </button>
-          <button
-            type="button"
-            aria-label="Move Right"
-            onClick={() => onStepNudge(1, 0)}
-            className="rounded border border-slate-700 bg-slate-900 p-1 text-slate-200 hover:bg-slate-800"
-          >
-            <ArrowRight className="h-3 w-3" />
-          </button>
-        </div>
+          <div className="flex items-center gap-1">
+            <span className="text-slate-400 mr-1">Nudge:</span>
+            <button
+              type="button"
+              aria-label="Move Left"
+              onClick={() => onStepNudge(-1, 0)}
+              className="rounded border border-slate-700 bg-slate-900 p-1 text-slate-200 hover:bg-slate-800"
+            >
+              <ArrowLeft className="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              aria-label="Move Up"
+              onClick={() => onStepNudge(0, -1)}
+              className="rounded border border-slate-700 bg-slate-900 p-1 text-slate-200 hover:bg-slate-800"
+            >
+              <ArrowUp className="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              aria-label="Move Down"
+              onClick={() => onStepNudge(0, 1)}
+              className="rounded border border-slate-700 bg-slate-900 p-1 text-slate-200 hover:bg-slate-800"
+            >
+              <ArrowDown className="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              aria-label="Move Right"
+              onClick={() => onStepNudge(1, 0)}
+              className="rounded border border-slate-700 bg-slate-900 p-1 text-slate-200 hover:bg-slate-800"
+            >
+              <ArrowRight className="h-3 w-3" />
+            </button>
+          </div>
 
-        <div className="flex items-center gap-2 text-slate-400">
-          <span className="inline-flex items-center gap-1">
-            <Grid3x3 className="h-3 w-3" /> {mapRevision.gridConfig.columns}×
-            {mapRevision.gridConfig.rows}
-          </span>
-          <span className="inline-flex items-center gap-1">
-            <Layers className="h-3 w-3" /> Sort #{renderState.depthDebug.characterCommandIndex}
-          </span>
+          <div className="flex items-center gap-2 text-slate-400">
+            <span className="inline-flex items-center gap-1">
+              <Grid3x3 className="h-3 w-3" /> {mapRevision.gridConfig.columns}×
+              {mapRevision.gridConfig.rows}
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <Layers className="h-3 w-3" /> Sort #{renderState.depthDebug.characterCommandIndex}
+            </span>
+          </div>
         </div>
       </div>
     </div>

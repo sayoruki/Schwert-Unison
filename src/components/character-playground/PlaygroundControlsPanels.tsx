@@ -56,6 +56,7 @@ export interface PlaygroundControlsPanelsProps {
   onSelectDirection: (dirId: string) => void;
   onDebugChange: (patch: Partial<PlaygroundDebugConfig>) => void;
   onClearEventLog: () => void;
+  compactOverlay?: boolean;
 }
 
 export function PlaygroundControlsPanels({
@@ -81,6 +82,7 @@ export function PlaygroundControlsPanels({
   onSelectDirection,
   onDebugChange,
   onClearEventLog,
+  compactOverlay = false,
 }: PlaygroundControlsPanelsProps) {
   const [tab, setTab] = useState<InspectorTab>('controls');
 
@@ -93,7 +95,11 @@ export function PlaygroundControlsPanels({
   );
 
   return (
-    <aside className="rounded-xl border border-slate-800 bg-[#0d121c] flex flex-col overflow-hidden text-xs">
+    <aside
+      className={`rounded-xl border border-slate-800 bg-[#0d121c] flex flex-col overflow-hidden text-xs ${
+        compactOverlay ? 'h-full shadow-2xl border-slate-700/90 bg-[#0d121c]/95 backdrop-blur-md' : ''
+      }`}
+    >
       {/* Sub-navigation */}
       <div
         role="tablist"
@@ -140,7 +146,11 @@ export function PlaygroundControlsPanels({
         </button>
       </div>
 
-      <div className="p-3.5 space-y-4 overflow-y-auto max-h-[680px]">
+      <div
+        className={`p-3.5 space-y-4 overflow-y-auto ${
+          compactOverlay ? 'flex-1 min-h-0' : 'max-h-[680px]'
+        }`}
+      >
         {tab === 'controls' && (
           <>
             {/* Read-Only Environment Map Pin */}
