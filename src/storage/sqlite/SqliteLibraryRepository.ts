@@ -120,8 +120,8 @@ export class SqliteLibraryRepository implements ILibraryRepository {
     SqliteLibraryRepository.pathTxMutexes.set(this.sqlitePath, current);
     await prev;
 
-    const db = this.ensureOpen();
     try {
+      const db = this.ensureOpen();
       db.exec('BEGIN IMMEDIATE');
       const tx = this.createTxHandle(db);
       try {
