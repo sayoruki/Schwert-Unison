@@ -1,12 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Columns2, Maximize2, RefreshCw, RotateCcw, Save, Square } from 'lucide-react';
 import {
+  CAELIA_64_QA_DISPLAY_NAME,
   DEFAULT_PLAYGROUND_SESSION_ID,
+  type DisposableDirectionalPreview,
   type PlaygroundDepthDebugSummary,
   type PlaygroundEventKind,
   type PlaygroundSessionRecord,
+  buildDisposableBuffersMap,
+  buildDisposablePreviewCapabilityReport,
+  canSavePlaygroundSessionWithQaState,
   evaluateCharacterFootprint,
+  getDisposablePreviewAvailableDirections,
   inspectCharacterCapabilities,
+  isInMemoryPreviewBlobKey,
+  resolveDisposablePreviewVisualFrame,
   resolvePlaygroundCharacterFrame,
   stepCharacterMovement,
 } from '../../character-playground/index.ts';
@@ -23,6 +31,7 @@ import {
 import { type PixelBuffer, decodePngBlobToPixelBuffer } from '../../pixel-editor/index.ts';
 import { CapabilityInspectorCard } from './CapabilityInspectorCard.tsx';
 import { CharacterSelectorPanel } from './CharacterSelectorPanel.tsx';
+import { DisposablePreviewPanel } from './DisposablePreviewPanel.tsx';
 import { PlaygroundCanvas } from './PlaygroundCanvas.tsx';
 import { PlaygroundControlsPanels } from './PlaygroundControlsPanels.tsx';
 import {
@@ -76,6 +85,15 @@ export function CharacterPlayground({
   const [displayMode, setDisplayModeState] = useState<PlaygroundDisplayMode>('standard');
   const [isInspectorOpen, setIsInspectorOpen] = useState(true);
   const [fullscreenFallbackActive, setFullscreenFallbackActive] = useState(false);
+  const [disposablePreview, setDisposablePreview] =
+    useState<DisposableDirectionalPreview | null>(null);
+  const [qaModeActive, setQaModeActive] = useState(false);
+  const [isQaCandidateSelected, setIsQaCandidateSelected] = useState(false);
+  const savedAnchorBeforePreviewRef = useRef<{
+    groundAnchorX: number;
+    groundAnchorY: number;
+    facingDirectionId: string;
+  } | null>(null);
 
   const playgroundRootRef = useRef<HTMLDivElement | null>(null);
   const displayModeRef = useRef<PlaygroundDisplayMode>('standard');
@@ -244,7 +262,7 @@ export function CharacterPlayground({
 
   const ensureBlobsLoaded = useCallback(async (shas: string[]) => {
     const missing = Array.from(new Set(shas)).filter(
-      (sha) => sha && !requestedBlobsRef.current.has(sha),
+      (sha) => sha && !isInMemoryPreviewBlobKey(sha) && !requestedBlobsRef.current.has(sha),
     );
     if (missing.length === 0) return;
 
@@ -346,7 +364,23 @@ export function CharacterPlayground({
     );
   }, [session?.characterPin, selectedCharacterEntry]);
 
+  const activeQaPreview =
+    isQaCandidateSelected && disposablePreview ? disposablePreview : null;
+
+  const disposableBuffers = useMemo(
+    () => (activeQaPreview ? buildDisposableBuffersMap(activeQaPreview) : null),
+    [activeQaPreview],
+  );
+
+  const canvasBuffersBySha = useMemo(
+    () => (disposableBuffers ? { ...buffersBySha, ...disposableBuffers } : buffersBySha),
+    [buffersBySha, disposableBuffers],
+  );
+
   const activeCapabilityReport = useMemo(() => {
+    if (activeQaPreview) {
+      return buildDisposablePreviewCapabilityReport(activeQaPreview);
+    }
     if (!selectedCharacterEntry || !selectedCharacterVersion || !session?.characterPin) {
       return null;
     }
@@ -358,9 +392,10 @@ export function CharacterPlayground({
       selectedDirectionalSpriteSetId:
         session.characterPin.selectedDirectionalSpriteSetId,
     });
-  }, [selectedCharacterEntry, selectedCharacterVersion, session?.characterPin]);
+  }, [activeQaPreview, selectedCharacterEntry, selectedCharacterVersion, session?.characterPin]);
 
   const activeDirectionalSpriteSet = useMemo(() => {
+    if (activeQaPreview) return null;
     if (!selectedCharacterEntry || !session?.characterPin?.selectedDirectionalSpriteSetId) {
       return null;
     }
@@ -369,9 +404,16 @@ export function CharacterPlayground({
         (s) => s.spriteSetId === session.characterPin?.selectedDirectionalSpriteSetId,
       ) ?? null
     );
-  }, [selectedCharacterEntry, session?.characterPin?.selectedDirectionalSpriteSetId]);
+  }, [activeQaPreview, selectedCharacterEntry, session?.characterPin?.selectedDirectionalSpriteSetId]);
 
   const visualFrame = useMemo(() => {
+    if (activeQaPreview && session) {
+      return resolveDisposablePreviewVisualFrame({
+        preview: activeQaPreview,
+        facingDirectionId: session.movement.facingDirectionId,
+        isMoving: session.movement.isMoving,
+      });
+    }
     if (!session?.characterPin) return null;
     return resolvePlaygroundCharacterFrame({
       staticSource: {
@@ -391,6 +433,7 @@ export function CharacterPlayground({
       speedScale: session.animationState.speedScale,
     });
   }, [
+    activeQaPreview,
     session?.characterPin,
     session?.animationState,
     session?.movement.facingDirectionId,
@@ -536,7 +579,190 @@ export function CharacterPlayground({
     };
   }, [session, activeMapRevision, definitionsLookup]);
 
+  const handleLoadDisposablePreview = useCallback((preview: DisposableDirectionalPreview) => {
+    const avail = getDisposablePreviewAvailableDirections(preview);
+    const defaultDir = avail[0] ?? 'S';
+    setQaModeActive(true);
+    setDisposablePreview(preview);
+    setIsQaCandidateSelected(true);
+    setAnimElapsedMs(0);
+    setErrorMessage(null);
+    setStatusMessage(
+      `Loaded ${preview.label} strictly in memory (zero Library or blob-store writes). Explicit session anchor (${preview.groundAnchor.groundAnchorX}, ${preview.groundAnchor.groundAnchorY}) applied.`,
+    );
+    setSession((prev) => {
+      if (!prev) return prev;
+      if (!savedAnchorBeforePreviewRef.current) {
+        savedAnchorBeforePreviewRef.current = {
+          groundAnchorX: prev.collision.groundAnchorX,
+          groundAnchorY: prev.collision.groundAnchorY,
+          facingDirectionId: prev.movement.facingDirectionId,
+        };
+      }
+      return {
+        ...prev,
+        movement: {
+          ...prev.movement,
+          facingDirectionId: defaultDir,
+          isMoving: false,
+        },
+        collision: {
+          ...prev.collision,
+          groundAnchorX: preview.groundAnchor.groundAnchorX,
+          groundAnchorY: preview.groundAnchor.groundAnchorY,
+        },
+        animationState: {
+          ...prev.animationState,
+          isPlaying: false,
+          manualFrameIndex: 0,
+        },
+        eventLog: [
+          makeClientEvent(
+            'character_selected',
+            `Loaded ephemeral in-memory QA preview "${preview.label}" (${avail.join(', ')}). Not persisted.`,
+          ),
+          ...prev.eventLog,
+        ].slice(0, 200),
+      };
+    });
+  }, []);
+
+  const handleSelectQaCandidate = useCallback(() => {
+    if (!disposablePreview) return;
+    const avail = getDisposablePreviewAvailableDirections(disposablePreview);
+    const defaultDir = avail[0] ?? 'S';
+    setIsQaCandidateSelected(true);
+    setAnimElapsedMs(0);
+    setErrorMessage(null);
+    setStatusMessage(
+      `Selected ${CAELIA_64_QA_DISPLAY_NAME} (DISPOSABLE QA — NOT IN LIBRARY). Session anchor (${disposablePreview.groundAnchor.groundAnchorX}, ${disposablePreview.groundAnchor.groundAnchorY}) applied.`,
+    );
+    setSession((prev) => {
+      if (!prev) return prev;
+      if (!savedAnchorBeforePreviewRef.current) {
+        savedAnchorBeforePreviewRef.current = {
+          groundAnchorX: prev.collision.groundAnchorX,
+          groundAnchorY: prev.collision.groundAnchorY,
+          facingDirectionId: prev.movement.facingDirectionId,
+        };
+      }
+      return {
+        ...prev,
+        movement: {
+          ...prev.movement,
+          facingDirectionId: defaultDir,
+          isMoving: false,
+        },
+        collision: {
+          ...prev.collision,
+          groundAnchorX: disposablePreview.groundAnchor.groundAnchorX,
+          groundAnchorY: disposablePreview.groundAnchor.groundAnchorY,
+        },
+        animationState: {
+          ...prev.animationState,
+          isPlaying: false,
+          manualFrameIndex: 0,
+        },
+      };
+    });
+  }, [disposablePreview]);
+
+  const handleReturnToLibrarySelection = useCallback(() => {
+    const restore = savedAnchorBeforePreviewRef.current;
+    savedAnchorBeforePreviewRef.current = null;
+    setIsQaCandidateSelected(false);
+    setAnimElapsedMs(0);
+    setErrorMessage(null);
+    setStatusMessage(
+      'Returned to Library Character Selector. Production selection state preserved untouched.',
+    );
+    setSession((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        movement: {
+          ...prev.movement,
+          facingDirectionId: restore?.facingDirectionId ?? prev.movement.facingDirectionId,
+          isMoving: false,
+        },
+        collision: restore
+          ? {
+              ...prev.collision,
+              groundAnchorX: restore.groundAnchorX,
+              groundAnchorY: restore.groundAnchorY,
+            }
+          : prev.collision,
+      };
+    });
+  }, []);
+
+  const handleDiscardDisposablePreview = useCallback(() => {
+    const restore = savedAnchorBeforePreviewRef.current;
+    savedAnchorBeforePreviewRef.current = null;
+    setIsQaCandidateSelected(false);
+    setDisposablePreview(null);
+    setAnimElapsedMs(0);
+    setErrorMessage(null);
+    setStatusMessage(
+      'Discarded in-memory QA preview and restored session anchor. Zero Library or blob-store records were written.',
+    );
+    setSession((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        movement: {
+          ...prev.movement,
+          facingDirectionId: restore?.facingDirectionId ?? prev.movement.facingDirectionId,
+          isMoving: false,
+        },
+        collision: restore
+          ? {
+              ...prev.collision,
+              groundAnchorX: restore.groundAnchorX,
+              groundAnchorY: restore.groundAnchorY,
+            }
+          : prev.collision,
+        eventLog: [
+          makeClientEvent(
+            'session_reset',
+            'Discarded ephemeral in-memory QA preview and cleared temporary buffers.',
+          ),
+          ...prev.eventLog,
+        ].slice(0, 200),
+      };
+    });
+  }, []);
+
+  const handleToggleQaMode = useCallback(
+    (enabled: boolean) => {
+      if (enabled) {
+        setQaModeActive(true);
+        setErrorMessage(null);
+        setStatusMessage(
+          'QA Mode enabled. Disposable QA selections stay strictly in memory and are excluded from Save Session.',
+        );
+      } else {
+        setQaModeActive(false);
+        if (disposablePreview || isQaCandidateSelected) {
+          handleDiscardDisposablePreview();
+        } else {
+          setStatusMessage('QA Mode disabled. Normal Character Selector active.');
+        }
+      }
+    },
+    [disposablePreview, isQaCandidateSelected, handleDiscardDisposablePreview],
+  );
+
   const persistSession = async (candidate: PlaygroundSessionRecord) => {
+    const saveGuard = canSavePlaygroundSessionWithQaState({
+      qaModeActive,
+      isQaCandidateSelected,
+      disposablePreview,
+    });
+    if (!saveGuard.allowed) {
+      setErrorMessage(saveGuard.reason);
+      return;
+    }
     setSaving(true);
     setErrorMessage(null);
     setStatusMessage(null);
@@ -584,6 +810,10 @@ export function CharacterPlayground({
         setErrorMessage(json?.error?.message ?? 'Unable to reset session.');
         return;
       }
+      setIsQaCandidateSelected(false);
+      setQaModeActive(false);
+      setDisposablePreview(null);
+      savedAnchorBeforePreviewRef.current = null;
       setSession(json.session);
       setDependencyReport(json.dependencyReport ?? null);
       setAnimElapsedMs(0);
@@ -809,6 +1039,9 @@ export function CharacterPlayground({
                     ?.currentRevisionId ?? null,
               };
 
+              setIsQaCandidateSelected(false);
+              setDisposablePreview(null);
+              savedAnchorBeforePreviewRef.current = null;
               setAnimElapsedMs(0);
               setSession((prev) =>
                 prev
@@ -846,6 +1079,18 @@ export function CharacterPlayground({
                   : prev,
               );
             }}
+            qaModeActive={qaModeActive}
+            onToggleQaMode={handleToggleQaMode}
+            qaCandidatePreview={disposablePreview}
+            isQaCandidateSelected={isQaCandidateSelected}
+            onSelectQaCandidate={handleSelectQaCandidate}
+            onReturnToLibrarySelection={handleReturnToLibrarySelection}
+          />
+
+          <DisposablePreviewPanel
+            activePreview={disposablePreview}
+            onLoadPreview={handleLoadDisposablePreview}
+            onDiscardPreview={handleDiscardDisposablePreview}
           />
 
           <CapabilityInspectorCard report={activeCapabilityReport} />
@@ -855,8 +1100,8 @@ export function CharacterPlayground({
         <PlaygroundCanvas
           mapRevision={activeMapRevision}
           definitionsLookup={definitionsLookup}
-          buffersBySha={buffersBySha}
-          characterLabel={session.characterPin?.displayName ?? null}
+          buffersBySha={canvasBuffersBySha}
+          characterLabel={activeQaPreview?.label ?? session.characterPin?.displayName ?? null}
           visualFrame={visualFrame}
           movement={session.movement}
           collision={session.collision}

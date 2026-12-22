@@ -1,8 +1,21 @@
 import { useMemo, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Search, ShieldAlert } from 'lucide-react';
 import {
+  AlertTriangle,
+  ArrowLeft,
+  CheckCircle2,
+  FlaskConical,
+  Search,
+  ShieldAlert,
+} from 'lucide-react';
+import {
+  CAELIA_64_QA_BADGE_LABEL,
+  CAELIA_64_QA_DISPLAY_NAME,
+  CAELIA_64_QA_FRAME_DIMENSIONS,
+  DISPOSABLE_PREVIEW_DIRECTIONS,
   PLAYGROUND_COMPATIBLE_ASSET_KINDS,
+  type DisposableDirectionalPreview,
   type PlaygroundCharacterPin,
+  isCaelia64QaPreviewVerified,
 } from '../../character-playground/index.ts';
 import type { PlaygroundCatalogCharacterEntry } from '../../character-playground/serverPlayground.ts';
 
@@ -15,12 +28,24 @@ export interface CharacterSelectorPanelProps {
     directionalSpriteSetId: string | null;
     animationId: string | null;
   }) => void;
+  qaModeActive?: boolean;
+  onToggleQaMode?: (enabled: boolean) => void;
+  qaCandidatePreview?: DisposableDirectionalPreview | null;
+  isQaCandidateSelected?: boolean;
+  onSelectQaCandidate?: () => void;
+  onReturnToLibrarySelection?: () => void;
 }
 
 export function CharacterSelectorPanel({
   characters,
   selectedPin,
   onSelectCharacterVersion,
+  qaModeActive = false,
+  onToggleQaMode,
+  qaCandidatePreview = null,
+  isQaCandidateSelected = false,
+  onSelectQaCandidate,
+  onReturnToLibrarySelection,
 }: CharacterSelectorPanelProps) {
   const [search, setSearch] = useState('');
   const [kindFilter, setKindFilter] = useState<string>('all');
@@ -49,16 +74,127 @@ export function CharacterSelectorPanel({
     [characters, selectedPin],
   );
 
+  const qaPreviewVerified = qaCandidatePreview
+    ? isCaelia64QaPreviewVerified(qaCandidatePreview)
+    : false;
+  const qaLoadedDirCount = qaCandidatePreview
+    ? DISPOSABLE_PREVIEW_DIRECTIONS.filter((dir) => Boolean(qaCandidatePreview.slots[dir])).length
+    : 0;
+
   return (
     <section className="rounded-xl border border-slate-800 bg-[#0d121c] p-3.5 space-y-3">
       <div className="flex items-center justify-between gap-2">
         <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
           Character Selector
         </h2>
-        <span className="font-mono tabular-nums text-[11px] text-slate-400">
-          {characters.filter((c) => c.compatible).length} compatible
-        </span>
+        <div className="flex items-center gap-2">
+          <span className="font-mono tabular-nums text-[11px] text-slate-400">
+            {characters.filter((c) => c.compatible).length} compatible
+          </span>
+          {onToggleQaMode && (
+            <button
+              type="button"
+              aria-pressed={qaModeActive}
+              onClick={() => onToggleQaMode(!qaModeActive)}
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-medium transition-colors whitespace-nowrap ${
+                qaModeActive
+                  ? 'border-amber-400/70 bg-amber-950/50 text-amber-200'
+                  : 'border-slate-700 bg-slate-900 text-slate-400 hover:text-slate-200 hover:border-slate-600'
+              }`}
+            >
+              <FlaskConical className="h-3 w-3 shrink-0" />
+              <span>QA Mode</span>
+            </button>
+          )}
+        </div>
       </div>
+
+      {/* Temporary QA-Only Character Selector Entry (strictly hidden unless QA Mode is active) */}
+      {qaModeActive && (
+        <div
+          data-qa-selector-entry="caelia-64"
+          className={`rounded-lg border p-2.5 space-y-2 text-xs ${
+            isQaCandidateSelected && qaPreviewVerified
+              ? 'border-amber-400/80 bg-amber-950/35'
+              : 'border-amber-500/40 bg-amber-950/15'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-amber-300">
+              <FlaskConical className="h-3 w-3 shrink-0" />
+              {CAELIA_64_QA_BADGE_LABEL}
+            </span>
+            <span className="font-mono tabular-nums text-[10px] text-amber-200/90">
+              {CAELIA_64_QA_FRAME_DIMENSIONS.width}×{CAELIA_64_QA_FRAME_DIMENSIONS.height} px
+            </span>
+          </div>
+
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <div className="font-medium text-slate-100 leading-snug">
+                {CAELIA_64_QA_DISPLAY_NAME}
+              </div>
+              <p className="mt-0.5 font-mono text-[10px] text-slate-400">
+                {qaPreviewVerified
+                  ? `8/8 verified SHA-256 · static 8-dir`
+                  : `${qaLoadedDirCount}/8 loaded · awaiting verified 64×64 PNGs`}
+              </p>
+            </div>
+
+            {qaPreviewVerified && onSelectQaCandidate && (
+              <button
+                type="button"
+                onClick={onSelectQaCandidate}
+                className={`shrink-0 rounded-md px-2 py-1 text-[11px] font-medium whitespace-nowrap ${
+                  isQaCandidateSelected
+                    ? 'bg-amber-500 text-slate-950'
+                    : 'border border-amber-500/50 bg-amber-900/40 text-amber-100 hover:bg-amber-800/50'
+                }`}
+              >
+                {isQaCandidateSelected ? 'Selected' : 'Select QA'}
+              </button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-4 gap-1">
+            {DISPOSABLE_PREVIEW_DIRECTIONS.map((dir) => {
+              const slot = qaCandidatePreview?.slots[dir];
+              return (
+                <div
+                  key={dir}
+                  className={`rounded border px-1 py-0.5 text-center font-mono text-[10px] ${
+                    slot
+                      ? 'border-emerald-500/40 bg-emerald-950/30 text-emerald-200'
+                      : 'border-slate-800 bg-slate-950/60 text-slate-500'
+                  }`}
+                >
+                  {dir} {slot ? `${slot.width}×${slot.height}` : '—'}
+                </div>
+              );
+            })}
+          </div>
+
+          {!qaPreviewVerified && (
+            <p className="text-[11px] leading-snug text-amber-200/85">
+              Load <span className="font-mono text-amber-100">S_64.png</span>–
+              <span className="font-mono text-amber-100">SW_64.png</span> in{' '}
+              <span className="font-medium">In-Memory QA Preview</span> below to verify SHA-256
+              and inspect Caelia in memory.
+            </p>
+          )}
+
+          {isQaCandidateSelected && onReturnToLibrarySelection && (
+            <button
+              type="button"
+              onClick={onReturnToLibrarySelection}
+              className="w-full inline-flex items-center justify-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-800"
+            >
+              <ArrowLeft className="h-3 w-3 shrink-0" />
+              <span>Return to Library Selection</span>
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Search & Filter */}
       <div className="space-y-2">

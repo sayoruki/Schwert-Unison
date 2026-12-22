@@ -86,7 +86,7 @@ const SWATCH_COLORS: readonly string[] = [
   '#a16207',
 ];
 
-function computeDefaultZoom(width: number, height: number): number {
+export function computeDefaultZoom(width: number, height: number): number {
   const maxDim = Math.max(width, height);
   if (maxDim <= 16) return 16;
   if (maxDim <= 32) return 12;
@@ -96,8 +96,81 @@ function computeDefaultZoom(width: number, height: number): number {
   return 1;
 }
 
-function clampZoom(value: number): number {
+export function clampZoom(value: number): number {
+  if (!Number.isFinite(value)) return 1;
   return Math.max(1, Math.min(32, Math.round(value)));
+}
+
+export function computeViewportSizeUpdate(
+  prev: { width: number; height: number },
+  rawWidth: number,
+  rawHeight: number,
+): { width: number; height: number } {
+  const nextWidth = Math.floor(rawWidth);
+  const nextHeight = Math.floor(rawHeight);
+  if (!Number.isFinite(nextWidth) || !Number.isFinite(nextHeight) || nextWidth <= 0 || nextHeight <= 0) {
+    return prev;
+  }
+  if (prev.width === nextWidth && prev.height === nextHeight) {
+    return prev;
+  }
+  return { width: nextWidth, height: nextHeight };
+}
+
+export function computeCanvasViewportMetrics(
+  bufferWidth: number,
+  bufferHeight: number,
+  zoom: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  panX: number,
+  panY: number,
+): { originX: number; originY: number; drawW: number; drawH: number } {
+  const safeZoom = clampZoom(zoom);
+  const drawW = bufferWidth * safeZoom;
+  const drawH = bufferHeight * safeZoom;
+  const originX = Math.floor((viewportWidth - drawW) / 2 + panX);
+  const originY = Math.floor((viewportHeight - drawH) / 2 + panY);
+  return { originX, originY, drawW, drawH };
+}
+
+export function mapClientPointToPixel(params: {
+  clientX: number;
+  clientY: number;
+  rectLeft: number;
+  rectTop: number;
+  rectWidth: number;
+  rectHeight: number;
+  backingWidth: number;
+  backingHeight: number;
+  originX: number;
+  originY: number;
+  zoom: number;
+}): PixelPoint | null {
+  const {
+    clientX,
+    clientY,
+    rectLeft,
+    rectTop,
+    rectWidth,
+    rectHeight,
+    backingWidth,
+    backingHeight,
+    originX,
+    originY,
+    zoom,
+  } = params;
+  if (rectWidth <= 0 || rectHeight <= 0 || backingWidth <= 0 || backingHeight <= 0 || zoom <= 0) {
+    return null;
+  }
+  const scaleX = backingWidth / rectWidth;
+  const scaleY = backingHeight / rectHeight;
+  const canvasX = (clientX - rectLeft) * scaleX;
+  const canvasY = (clientY - rectTop) * scaleY;
+  return {
+    x: Math.floor((canvasX - originX) / zoom),
+    y: Math.floor((canvasY - originY) / zoom),
+  };
 }
 
 function drawCanvasBackdrop(
@@ -370,12 +443,9 @@ export function PixelEditor({
     if (!el) return;
     const updateSize = () => {
       const rect = el.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        setViewportSize({
-          width: Math.floor(rect.width),
-          height: Math.floor(rect.height),
-        });
-      }
+      const measuredW = el.clientWidth > 0 ? el.clientWidth : rect.width;
+      const measuredH = el.clientHeight > 0 ? el.clientHeight : rect.height;
+      setViewportSize((prev) => computeViewportSizeUpdate(prev, measuredW, measuredH));
     };
     updateSize();
     const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateSize) : null;
@@ -475,13 +545,19 @@ export function PixelEditor({
     };
   }, [handleUndo, handleRedo, handleClearSelection, selection]);
 
-  const computeCanvasOrigin = useCallback(() => {
-    const drawW = displayBuffer.width * zoom;
-    const drawH = displayBuffer.height * zoom;
-    const originX = Math.floor((viewportSize.width - drawW) / 2 + pan.x);
-    const originY = Math.floor((viewportSize.height - drawH) / 2 + pan.y);
-    return { originX, originY, drawW, drawH };
-  }, [displayBuffer.width, displayBuffer.height, zoom, viewportSize.width, viewportSize.height, pan.x, pan.y]);
+  const computeCanvasOrigin = useCallback(
+    () =>
+      computeCanvasViewportMetrics(
+        displayBuffer.width,
+        displayBuffer.height,
+        zoom,
+        viewportSize.width,
+        viewportSize.height,
+        pan.x,
+        pan.y,
+      ),
+    [displayBuffer.width, displayBuffer.height, zoom, viewportSize.width, viewportSize.height, pan.x, pan.y],
+  );
 
   // Render main nearest-neighbor canvas + grid + selection + brush cursor overlay
   useEffect(() => {
@@ -627,12 +703,20 @@ export function PixelEditor({
       const canvas = mainCanvasRef.current;
       if (!canvas) return null;
       const rect = canvas.getBoundingClientRect();
-      const localX = clientX - rect.left;
-      const localY = clientY - rect.top;
       const { originX, originY } = computeCanvasOrigin();
-      const px = Math.floor((localX - originX) / zoom);
-      const py = Math.floor((localY - originY) / zoom);
-      return { x: px, y: py };
+      return mapClientPointToPixel({
+        clientX,
+        clientY,
+        rectLeft: rect.left,
+        rectTop: rect.top,
+        rectWidth: rect.width,
+        rectHeight: rect.height,
+        backingWidth: canvas.width,
+        backingHeight: canvas.height,
+        originX,
+        originY,
+        zoom,
+      });
     },
     [computeCanvasOrigin, zoom],
   );
@@ -1222,7 +1306,7 @@ export function PixelEditor({
         <div className="flex flex-col min-w-0">
           <div
             ref={viewportRef}
-            className="relative flex-1 min-h-[420px] lg:min-h-[540px] bg-[#070a11] select-none overflow-hidden"
+            className="relative h-[460px] sm:h-[520px] lg:h-[580px] w-full shrink-0 bg-[#070a11] select-none overflow-hidden"
           >
             <canvas
               ref={mainCanvasRef}
@@ -1232,7 +1316,8 @@ export function PixelEditor({
               onPointerCancel={finishGesture}
               onPointerLeave={() => setHoverPixel(null)}
               onWheel={handleWheel}
-              className={`block h-full w-full touch-none ${effectiveCursorClass}`}
+              style={{ imageRendering: 'pixelated' }}
+              className={`absolute inset-0 block h-full w-full touch-none ${effectiveCursorClass}`}
             />
           </div>
 
