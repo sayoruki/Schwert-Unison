@@ -117,18 +117,16 @@ export class LibraryCoordinator {
         return storedBlobs;
       }
 
-      const existingAssetRes = await this.repository.getAssetById(params.assetId);
-      if (!existingAssetRes.ok) {
-        return existingAssetRes;
-      }
-      if (!existingAssetRes.value) {
-        return errResult(
-          new StorageError('ASSET_NOT_FOUND', `Asset "${params.assetId}" not found`),
-        );
-      }
-      const prevPreferredId = existingAssetRes.value.currentPreferredVersionId;
-
       const txRes = await this.repository.runInTransaction(async (tx) => {
+        const currentAssetRes = await this.repository.getAssetById(params.assetId);
+        if (!currentAssetRes.ok) {
+          throw currentAssetRes.error;
+        }
+        if (!currentAssetRes.value) {
+          throw new StorageError('ASSET_NOT_FOUND', `Asset "${params.assetId}" not found`);
+        }
+        const prevPreferredId = currentAssetRes.value.currentPreferredVersionId;
+
         await tx.appendImmutableVersion(params.assetId, version);
         if (params.markPreviousPreferredSuperseded && prevPreferredId) {
           await tx.markSuperseded(params.assetId, prevPreferredId, version.versionId);

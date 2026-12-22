@@ -275,11 +275,31 @@ export class LibraryWorkflowService {
             new StorageError('VALIDATION_CONTRACT_ERROR', 'A version cannot supersede itself'),
           );
         }
-        if (!versionIds.has(params.supersedePreviousVersionId)) {
+        const targetVersion = history.find(
+          (v) => v.versionId === params.supersedePreviousVersionId,
+        );
+        if (!targetVersion) {
           return errResult(
             new StorageError(
               'VERSION_NOT_FOUND',
               `Cannot supersede missing version "${params.supersedePreviousVersionId}"`,
+            ),
+          );
+        }
+        if (targetVersion.versionRelationships.supersededByVersionId !== null) {
+          return errResult(
+            new StorageError(
+              'VERSION_ALREADY_SUPERSEDED',
+              `Version "${params.supersedePreviousVersionId}" of asset "${params.assetId}" is already superseded by "${targetVersion.versionRelationships.supersededByVersionId}" and cannot be superseded by "${version.versionId}"`,
+              {
+                details: {
+                  assetId: params.assetId,
+                  olderVersionId: params.supersedePreviousVersionId,
+                  existingSupersededByVersionId:
+                    targetVersion.versionRelationships.supersededByVersionId,
+                  requestedSupersededByVersionId: version.versionId,
+                },
+              },
             ),
           );
         }
@@ -1305,24 +1325,36 @@ export class LibraryWorkflowService {
       );
     }
 
-    if (newerRes.value.versionRelationships.supersededByVersionId === olderVersionId) {
+    if (olderRes.value.versionRelationships.supersededByVersionId !== null) {
       return errResult(
         new StorageError(
-          'VALIDATION_CONTRACT_ERROR',
-          `Cyclic supersession rejected: "${newerVersionId}" is already superseded by "${olderVersionId}"`,
+          'VERSION_ALREADY_SUPERSEDED',
+          `Version "${olderVersionId}" of asset "${assetId}" is already superseded by "${olderRes.value.versionRelationships.supersededByVersionId}" and cannot be superseded by "${newerVersionId}"`,
+          {
+            details: {
+              assetId,
+              olderVersionId,
+              existingSupersededByVersionId:
+                olderRes.value.versionRelationships.supersededByVersionId,
+              requestedSupersededByVersionId: newerVersionId,
+            },
+          },
         ),
       );
     }
 
-    const shouldPromote =
-      options?.promoteNewerToPreferred !== false &&
-      assetRes.value.currentPreferredVersionId === olderVersionId;
     const updatedAt = options?.updatedAt ?? new Date().toISOString();
 
     const txRes = await this.repository.runInTransaction(async (tx) => {
       await tx.markSuperseded(assetId, olderVersionId, newerVersionId);
-      if (shouldPromote) {
-        await tx.setCurrentPreferredVersion(assetId, newerVersionId, updatedAt);
+      if (options?.promoteNewerToPreferred !== false) {
+        const currentAssetRes = await this.repository.getAssetById(assetId);
+        if (!currentAssetRes.ok) {
+          throw currentAssetRes.error;
+        }
+        if (currentAssetRes.value?.currentPreferredVersionId === olderVersionId) {
+          await tx.setCurrentPreferredVersion(assetId, newerVersionId, updatedAt);
+        }
       }
     });
     if (!txRes.ok) return txRes;

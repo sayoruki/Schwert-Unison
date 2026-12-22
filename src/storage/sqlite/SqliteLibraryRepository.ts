@@ -54,7 +54,7 @@ export class SqliteLibraryRepository implements ILibraryRepository {
   readonly backendId = 'local_sqlite_fs';
   readonly sqlitePath: string;
   private db: DatabaseSync | null = null;
-  private txMutex: Promise<void> = Promise.resolve();
+  private static readonly pathTxMutexes = new Map<string, Promise<void>>();
   private readonly durableAcrossDeployments: boolean;
 
   constructor(sqlitePath: string, options?: { durableAcrossDeployments?: boolean }) {
@@ -113,10 +113,11 @@ export class SqliteLibraryRepository implements ILibraryRepository {
 
   async runInTransaction<T>(fn: (tx: ILibraryTransaction) => Promise<T>): Promise<StorageResult<T>> {
     let release!: () => void;
-    const prev = this.txMutex;
-    this.txMutex = new Promise<void>((resolve) => {
+    const prev = SqliteLibraryRepository.pathTxMutexes.get(this.sqlitePath) ?? Promise.resolve();
+    const current = new Promise<void>((resolve) => {
       release = resolve;
     });
+    SqliteLibraryRepository.pathTxMutexes.set(this.sqlitePath, current);
     await prev;
 
     const db = this.ensureOpen();
@@ -138,6 +139,9 @@ export class SqliteLibraryRepository implements ILibraryRepository {
     } catch (err) {
       return errResult(this.mapError(err));
     } finally {
+      if (SqliteLibraryRepository.pathTxMutexes.get(this.sqlitePath) === current) {
+        SqliteLibraryRepository.pathTxMutexes.delete(this.sqlitePath);
+      }
       release();
     }
   }
@@ -270,28 +274,139 @@ export class SqliteLibraryRepository implements ILibraryRepository {
       },
 
       markSuperseded: async (assetId, olderVersionId, newerVersionId) => {
+        if (olderVersionId === newerVersionId) {
+          throw new StorageError(
+            'VALIDATION_CONTRACT_ERROR',
+            'A version cannot supersede itself',
+            { details: { assetId, versionId: olderVersionId } },
+          );
+        }
+
         const older = db
-          .prepare('SELECT relationships_json FROM asset_versions WHERE asset_id = ? AND version_id = ?')
-          .get(assetId, olderVersionId) as { relationships_json: string } | undefined;
+          .prepare(
+            'SELECT superseded_by_version_id, relationships_json FROM asset_versions WHERE asset_id = ? AND version_id = ?',
+          )
+          .get(assetId, olderVersionId) as
+          | { superseded_by_version_id: string | null; relationships_json: string }
+          | undefined;
         const newer = db
-          .prepare('SELECT version_id FROM asset_versions WHERE asset_id = ? AND version_id = ?')
-          .get(assetId, newerVersionId);
+          .prepare(
+            'SELECT superseded_by_version_id, relationships_json FROM asset_versions WHERE asset_id = ? AND version_id = ?',
+          )
+          .get(assetId, newerVersionId) as
+          | { superseded_by_version_id: string | null; relationships_json: string }
+          | undefined;
 
         if (!older || !newer) {
           throw new StorageError(
             'VERSION_NOT_FOUND',
             `Cannot mark superseded: missing version for asset "${assetId}"`,
+            {
+              details: {
+                assetId,
+                olderVersionId,
+                newerVersionId,
+                olderExists: Boolean(older),
+                newerExists: Boolean(newer),
+              },
+            },
           );
         }
+
         const rel = JSON.parse(older.relationships_json) as Record<string, unknown>;
+        const colTarget = older.superseded_by_version_id;
+        const jsonTarget =
+          rel.supersededByVersionId === null || rel.supersededByVersionId === undefined
+            ? null
+            : String(rel.supersededByVersionId);
+
+        if (colTarget !== null || jsonTarget !== null) {
+          const existingTarget = colTarget ?? jsonTarget;
+          throw new StorageError(
+            'VERSION_ALREADY_SUPERSEDED',
+            `Version "${olderVersionId}" of asset "${assetId}" is already superseded by "${existingTarget}" and cannot be superseded by "${newerVersionId}"`,
+            {
+              details: {
+                assetId,
+                olderVersionId,
+                existingSupersededByVersionId: existingTarget,
+                requestedSupersededByVersionId: newerVersionId,
+                ...(colTarget !== null && jsonTarget !== null && colTarget !== jsonTarget
+                  ? { existingColumnTarget: colTarget, existingJsonTarget: jsonTarget }
+                  : {}),
+              },
+            },
+          );
+        }
+
+        const readSupersessionTarget = (versionId: string): string | null => {
+          const row = db
+            .prepare(
+              'SELECT superseded_by_version_id, relationships_json FROM asset_versions WHERE asset_id = ? AND version_id = ?',
+            )
+            .get(assetId, versionId) as
+            | { superseded_by_version_id: string | null; relationships_json: string }
+            | undefined;
+          if (!row) {
+            return null;
+          }
+          if (row.superseded_by_version_id !== null) {
+            return row.superseded_by_version_id;
+          }
+          const parsed = JSON.parse(row.relationships_json) as Record<string, unknown>;
+          return parsed.supersededByVersionId === null || parsed.supersededByVersionId === undefined
+            ? null
+            : String(parsed.supersededByVersionId);
+        };
+
+        const visited = new Set<string>([olderVersionId]);
+        const chain: string[] = [olderVersionId, newerVersionId];
+        let cursor: string | null = newerVersionId;
+        while (cursor !== null) {
+          if (cursor === olderVersionId) {
+            throw new StorageError(
+              'VALIDATION_CONTRACT_ERROR',
+              `Cyclic supersession rejected: superseding "${olderVersionId}" with "${newerVersionId}" creates a cycle (${chain.join(' -> ')})`,
+              {
+                details: { assetId, olderVersionId, newerVersionId, cycleChain: chain },
+              },
+            );
+          }
+          if (visited.has(cursor)) {
+            break;
+          }
+          visited.add(cursor);
+          const nextTarget = readSupersessionTarget(cursor);
+          if (nextTarget !== null) {
+            chain.push(nextTarget);
+          }
+          cursor = nextTarget;
+        }
+
         rel.supersededByVersionId = newerVersionId;
 
-        // Only updates superseded_by_version_id pointer; never alters historical approval or validation records
-        db.prepare(
-          `UPDATE asset_versions
-           SET superseded_by_version_id = ?, relationships_json = ?
-           WHERE asset_id = ? AND version_id = ?`,
-        ).run(newerVersionId, JSON.stringify(rel), assetId, olderVersionId);
+        // Only updates superseded_by_version_id pointer when currently NULL; never alters historical approval or validation records
+        const updateInfo = db
+          .prepare(
+            `UPDATE asset_versions
+             SET superseded_by_version_id = ?, relationships_json = ?
+             WHERE asset_id = ? AND version_id = ? AND superseded_by_version_id IS NULL`,
+          )
+          .run(newerVersionId, JSON.stringify(rel), assetId, olderVersionId);
+
+        if (updateInfo.changes !== 1) {
+          throw new StorageError(
+            'VERSION_ALREADY_SUPERSEDED',
+            `Version "${olderVersionId}" of asset "${assetId}" could not be superseded because its supersession state changed`,
+            {
+              details: {
+                assetId,
+                olderVersionId,
+                requestedSupersededByVersionId: newerVersionId,
+              },
+            },
+          );
+        }
       },
 
       saveTechnicalValidation: async (assetId, versionId, rawRecord) => {

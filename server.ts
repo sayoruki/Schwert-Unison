@@ -457,6 +457,7 @@ function httpStatusForStorageError(code: StorageErrorCode, details?: Record<stri
       return 400;
     case 'IMMUTABLE_BLOB_CONFLICT':
     case 'IMMUTABLE_VERSION_CONFLICT':
+    case 'VERSION_ALREADY_SUPERSEDED':
     case 'CONSISTENCY_VIOLATION':
       return 409;
     case 'CLOUD_BACKEND_WITHDRAWN':
